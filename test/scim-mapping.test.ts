@@ -1,0 +1,145 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { toScimUser, toScimList, parsePagination, parseFilter, ScimFilterError, SCIM_ENTERPRISE_SCHEMA } from '../src/scim.ts'
+import type { DirectoryUser } from '../src/directory.ts'
+
+const BASE = 'https://sso.company.internal'
+const 张三: DirectoryUser = { sub: '10001', name: '张三', dept: '平台组', email: 'a@b.c', mobile: '13800000001', dingtalkUserId: '10001', status: 'active' }
+const 李四: DirectoryUser = { sub: '10002', name: '李四', dept: '业务组', dingtalkUserId: '10002', status: 'disabled' }
+
+/** 构造带查询串的 SCIM Users 请求 URL */
+function usersUrl(query = ''): URL {
+  return new URL(`${BASE}/scim/v2/Users${query}`)
+}
+
+/** filter 值按 URL 规范编码,避免手写百分号 */
+function filterUrl(filter: string): URL {
+  return usersUrl(`?filter=${encodeURIComponent(filter)}`)
+}
+
+/** 5 个连续工号的用户,用于分页断言 */
+function fiveUsers(): DirectoryUser[] {
+  return ['1', '2', '3', '4', '5'].map((n) => ({
+    sub: `1000${n}`,
+    name: `用户${n}`,
+    dept: '平台组',
+    dingtalkUserId: `1000${n}`,
+    status: 'active'
+  }))
+}
+
+test('toScimUser:id/userName/externalId 都是工号', () => {
+  const r = toScimUser(张三, BASE)
+  assert.equal(r.id, '10001')
+  assert.equal(r.userName, '10001')
+  assert.equal(r.externalId, '10001')
+})
+
+test('toScimUser:姓名映射到 name.formatted 与 displayName', () => {
+  const r = toScimUser(张三, BASE)
+  assert.equal(r.name.formatted, '张三')
+  assert.equal(r.displayName, '张三')
+})
+
+test('toScimUser:active 由 status 决定', () => {
+  assert.equal(toScimUser(张三, BASE).active, true)
+})
+
+test('toScimUser:enterprise 扩展带工号与部门', () => {
+  const r = toScimUser(张三, BASE)
+  assert.equal(r[SCIM_ENTERPRISE_SCHEMA].employeeNumber, '10001')
+  assert.equal(r[SCIM_ENTERPRISE_SCHEMA].department, '平台组')
+})
+
+test('toScimUser:meta.location 指向单个用户资源', () => {
+  const r = toScimUser(张三, BASE)
+  assert.equal(r.meta.location, 'https://sso.company.internal/scim/v2/Users/10001')
+  assert.equal(r.meta.resourceType, 'User')
+})
+
+test('toScimUser:baseUrl 尾部斜杠不会拼出双斜杠', () => {
+  const r = toScimUser(张三, `${BASE}/`)
+  assert.equal(r.meta.location, 'https://sso.company.internal/scim/v2/Users/10001')
+})
+
+test('toScimUser:有邮箱/手机号时各返回一个 primary 值', () => {
+  const r = toScimUser(张三, BASE)
+  assert.deepEqual(r.emails, [{ value: 'a@b.c', primary: true }])
+  assert.deepEqual(r.phoneNumbers, [{ value: '13800000001', primary: true }])
+})
+
+test('toScimUser:没有邮箱/手机号时不出现在资源里(不给空数组)', () => {
+  const r = toScimUser(李四, BASE)
+  assert.equal('emails' in r, false)
+  assert.equal('phoneNumbers' in r, false)
+})
+
+test('toScimUser:禁用账号 active 为 false', () => {
+  assert.equal(toScimUser(李四, BASE).active, false)
+})
+
+test('toScimList:按 startIndex/count 切片并带总数', () => {
+  const r = toScimList(fiveUsers(), { startIndex: 2, count: 2, baseUrl: BASE })
+  assert.equal(r.Resources.length, 2)
+  assert.equal(r.totalResults, 5)
+  assert.equal(r.itemsPerPage, 2)
+  assert.equal(r.startIndex, 2)
+  assert.equal(r.Resources[0].id, '10002')
+})
+
+test('toScimList:startIndex 超出总数时返回空页但总数不变', () => {
+  const r = toScimList(fiveUsers(), { startIndex: 99, count: 100, baseUrl: BASE })
+  assert.equal(r.Resources.length, 0)
+  assert.equal(r.itemsPerPage, 0)
+  assert.equal(r.totalResults, 5)
+})
+
+test('parsePagination:无参数时 startIndex=1、count=100', () => {
+  assert.deepEqual(parsePagination(usersUrl()), { startIndex: 1, count: 100 })
+})
+
+test('parsePagination:count=0 视为非法,取默认 100', () => {
+  assert.deepEqual(parsePagination(usersUrl('?count=0')), { startIndex: 1, count: 100 })
+})
+
+test('parsePagination:count 上限 500', () => {
+  assert.deepEqual(parsePagination(usersUrl('?count=1000')), { startIndex: 1, count: 500 })
+})
+
+test('parsePagination:count=abc 视为非法,取默认 100', () => {
+  assert.deepEqual(parsePagination(usersUrl('?count=abc')), { startIndex: 1, count: 100 })
+})
+
+test('parsePagination:startIndex=0 回落到 1', () => {
+  assert.deepEqual(parsePagination(usersUrl('?startIndex=0')), { startIndex: 1, count: 100 })
+})
+
+test('parsePagination:合法参数原样生效', () => {
+  assert.deepEqual(parsePagination(usersUrl('?startIndex=3&count=20')), { startIndex: 3, count: 20 })
+})
+
+test('parseFilter:解析 userName eq "10001"', () => {
+  assert.deepEqual(parseFilter(filterUrl('userName eq "10001"')), { attribute: 'userName', value: '10001' })
+})
+
+test('parseFilter:解析 externalId eq "10001"', () => {
+  assert.deepEqual(parseFilter(filterUrl('externalId eq "10001"')), { attribute: 'externalId', value: '10001' })
+})
+
+test('parseFilter:未支持的操作符或属性一律报错,不静默忽略', () => {
+  for (const f of ['name eq "x"', 'userName co "1"', 'name co "x"', 'userName eq "a\\"b"']) {
+    assert.throws(
+      () => parseFilter(filterUrl(f)),
+      (e: unknown) => e instanceof ScimFilterError,
+      `应拒绝过滤器: ${f}`
+    )
+  }
+})
+
+test('parseFilter:无 filter 参数返回 null', () => {
+  assert.equal(parseFilter(usersUrl()), null)
+})
+
+test('parseFilter:值里的 * 原样保留,由调用方做精确相等比较', () => {
+  assert.deepEqual(parseFilter(filterUrl('userName eq "*"')), { attribute: 'userName', value: '*' })
+})
