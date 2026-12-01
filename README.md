@@ -42,6 +42,7 @@ npm 脚本:
 | `SSO_DATA_DIR` | `./data` | 运行时状态目录:`sessions.json`、`refresh_tokens.json`、`audit.jsonl` |
 | `SSO_KEYS_DIR` | `./keys` | RS256 密钥环目录(见下文) |
 | `SSO_CLIENTS_PATH` | `./clients.json` | 客户端注册文件路径 |
+| `SSO_SCIM_TOKEN` | 未设置 | SCIM 只读目录接口的服务令牌,请求需带 `Authorization: Bearer <令牌>`;**留空则 `/scim/v2/*` 一律返回 503**(即接口未启用)。令牌应随机生成且不要提交到版本库,同一个值需同步配置到 IM 侧的 SCIM 同步任务 |
 | `SSO_SESSION_TTL_HOURS` | `8` | SSO 会话(`sso_sid`)有效期(小时),访问时滑动续期 |
 | `SSO_ACCESS_TOKEN_TTL_SECONDS` | `600` | access_token 寿命(秒),须为 ≥1 的整数,否则快速失败 |
 | `SSO_ID_TOKEN_TTL_SECONDS` | `600` | id_token 寿命(秒),须为 ≥1 的整数,否则快速失败 |
@@ -172,6 +173,18 @@ npm run key:prune       # 例:[keys] 已退休: ab12...
 | `/reset/request` | POST | 发送重置验证码:统一文案防枚举;IP 10/h + 冷却 60s + 5/h 限流;禁用账号/无邮箱/未配置 SMTP 均静默不发信 |
 | `/reset/confirm` | POST | 校验验证码并重置密码(仅要求 ≥8 位,与 `/profile` 一致);成功后吊销该用户全部会话与 refresh token,并邮件通知;**同一 IP 10 次/分钟限流,超限返回统一失败文案且不消费验证码** |
 | `/healthz` | GET | 健康检查,返回 `{"status":"ok"}` |
+| `/scim/v2/Users` | GET | SCIM 2.0 只读用户列表;支持 `startIndex`/`count` 分页与 `userName eq "..."`、`externalId eq "..."` 精确过滤,返回 `ListResponse`(`totalResults` + `Resources`)。需带服务令牌 `Authorization: Bearer <SSO_SCIM_TOKEN>` |
+| `/scim/v2/Users/{id}` | GET | SCIM 2.0 只读单用户;`{id}` 为工号(`sub`),做 URL 编码。找不到返回 SCIM 404 |
+| `/scim/v2/ServiceProviderConfig` | GET | SCIM 2.0 能力声明:声明只读(`patch`/`bulk`/`changePassword` 均 unsupported),过滤器与排序 supported |
+
+## SCIM 只读目录
+
+IM(及其他下游系统)通过 SCIM 2.0 增量对账员工目录。实现要点:
+
+- **只读**:仅支持 `GET`;`POST`/`PUT`/`PATCH`/`DELETE` 一律 405,`ServiceProviderConfig` 中也声明写能力 unsupported。
+- **鉴权**:统一使用服务令牌 `SSO_SCIM_TOKEN`(`Authorization: Bearer <令牌>`,常量时间比较)。未配置令牌时所有 SCIM 请求返回 503;令牌缺失或错误返回 401。限流 60 次/分钟/IP。
+- **只支持两种过滤器**:`userName eq "..."` 与 `externalId eq "..."`(值须用双引号包裹,精确匹配,不做通配);其他过滤器语法返回 SCIM 400 `invalidFilter`。不带 `filter` 时返回全量,由 `startIndex`(1 基,默认 1)与 `count`(默认 100,上限 500)分页。
+- **字段映射**:`id` / `userName` / `externalId` 均为工号(`sub`);`name.formatted` 与 `displayName` 为姓名;`active` 为 `status === 'active'`(即 `status !== 'disabled'`);企业扩展 `urn:ietf:params:scim:schemas:extension:enterprise:2.0:User` 下 `employeeNumber` 为工号、`department` 为部门(`dept`);`emails` / `phoneNumbers` 仅在目录中存在对应属性时输出。
 
 ## 测试
 
