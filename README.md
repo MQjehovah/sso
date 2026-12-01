@@ -2,7 +2,7 @@
 
 ## 项目定位
 
-本仓库是公司内部的 OIDC Provider(OpenID Connect 认证中心),基于 Node.js 原生 HTTP 实现,不依赖任何 Web 框架。它实现授权码模式(Authorization Code)+ PKCE S256,提供钉钉扫码与 LDAP(或开发/烟测用的文件目录)账号密码两种登录通道,统一为 agent(零号员工)、market(能力市场)、rag(企业知识库)、router(算力网关控制台)、dashboard(员工 AI 工作台)提供单点登录与身份令牌。签名采用 RS256 密钥环(active 签发、verifying 继续验签);机密客户端密钥由环境变量注入,公共客户端(如 dashboard,安装包分发场景)不持有密钥,以 PKCE 保护授权码流程。
+本仓库是公司内部的 OIDC Provider(OpenID Connect 认证中心),基于 Node.js 原生 HTTP 实现,不依赖任何 Web 框架。它实现授权码模式(Authorization Code)+ PKCE S256,提供钉钉扫码与 LDAP(或开发/烟测用的文件目录)账号密码两种登录通道,统一为 agent(零号员工)、market(能力市场)、rag(企业知识库)、router(算力网关控制台)、dashboard(员工 AI 工作台)、im(公司 IM)提供单点登录与身份令牌。签名采用 RS256 密钥环(active 签发、verifying 继续验签);机密客户端密钥由环境变量注入,公共客户端(如 dashboard,安装包分发场景)不持有密钥,以 PKCE 保护授权码流程。
 
 ## 快速开始
 
@@ -42,7 +42,7 @@ npm 脚本:
 | `SSO_DATA_DIR` | `./data` | 运行时状态目录:`sessions.json`、`refresh_tokens.json`、`audit.jsonl` |
 | `SSO_KEYS_DIR` | `./keys` | RS256 密钥环目录(见下文) |
 | `SSO_CLIENTS_PATH` | `./clients.json` | 客户端注册文件路径 |
-| `SSO_SCIM_TOKEN` | 未设置 | SCIM 只读目录接口的服务令牌,请求需带 `Authorization: Bearer <令牌>`;**留空则 `/scim/v2/*` 一律返回 503**(即接口未启用)。令牌应随机生成且不要提交到版本库,同一个值需同步配置到 IM 侧的 SCIM 同步任务 |
+| `SSO_SCIM_TOKEN` | 未设置 | SCIM 只读目录接口的服务令牌,请求需带 `Authorization: Bearer <令牌>`;**留空则 `/scim/v2/*` 一律返回 503**(即接口未启用)。令牌须随机生成且**长度 ≥ 16**,短于此视为误配(启动/求值时告警并按未配置处理 → 503),防止把 `1` 这类令牌配到内网就对外服务。不要提交到版本库,同一个值需同步配置到 IM 侧的 SCIM 同步任务 |
 | `SSO_SESSION_TTL_HOURS` | `8` | SSO 会话(`sso_sid`)有效期(小时),访问时滑动续期 |
 | `SSO_ACCESS_TOKEN_TTL_SECONDS` | `600` | access_token 寿命(秒),须为 ≥1 的整数,否则快速失败 |
 | `SSO_ID_TOKEN_TTL_SECONDS` | `600` | id_token 寿命(秒),须为 ≥1 的整数,否则快速失败 |
@@ -175,23 +175,24 @@ npm run key:prune       # 例:[keys] 已退休: ab12...
 | `/healthz` | GET | 健康检查,返回 `{"status":"ok"}` |
 | `/scim/v2/Users` | GET | SCIM 2.0 只读用户列表;支持 `startIndex`/`count` 分页与 `userName eq "..."`、`externalId eq "..."` 精确过滤,返回 `ListResponse`(`totalResults` + `Resources`)。需带服务令牌 `Authorization: Bearer <SSO_SCIM_TOKEN>` |
 | `/scim/v2/Users/{id}` | GET | SCIM 2.0 只读单用户;`{id}` 为工号(`sub`),做 URL 编码。找不到返回 SCIM 404 |
-| `/scim/v2/ServiceProviderConfig` | GET | SCIM 2.0 能力声明:声明只读(`patch`/`bulk`/`changePassword` 均 unsupported),过滤器与排序 supported |
+| `/scim/v2/ServiceProviderConfig` | GET | SCIM 2.0 能力声明:声明只读(`patch`/`bulk`/`changePassword` 均 unsupported),过滤器 supported,排序 unsupported |
 
 ## SCIM 只读目录
 
 IM(及其他下游系统)通过 SCIM 2.0 增量对账员工目录。实现要点:
 
-- **只读**:仅支持 `GET`;`POST`/`PUT`/`PATCH`/`DELETE` 一律 405,`ServiceProviderConfig` 中也声明写能力 unsupported。
-- **鉴权**:统一使用服务令牌 `SSO_SCIM_TOKEN`(`Authorization: Bearer <令牌>`,常量时间比较)。未配置令牌时所有 SCIM 请求返回 503;令牌缺失或错误返回 401。限流 60 次/分钟/IP。
-- **只支持两种过滤器**:`userName eq "..."` 与 `externalId eq "..."`(值须用双引号包裹,精确匹配,不做通配);其他过滤器语法返回 SCIM 400 `invalidFilter`。不带 `filter` 时返回全量,由 `startIndex`(1 基,默认 1)与 `count`(默认 100,上限 500)分页。
-- **字段映射**:`id` / `userName` / `externalId` 均为工号(`sub`);`name.formatted` 与 `displayName` 为姓名;`active` 为 `status === 'active'`(即 `status !== 'disabled'`);企业扩展 `urn:ietf:params:scim:schemas:extension:enterprise:2.0:User` 下 `employeeNumber` 为工号、`department` 为部门(`dept`);`emails` / `phoneNumbers` 仅在目录中存在对应属性时输出。
+- **只读**:仅支持 `GET`;`POST`/`PUT`/`PATCH`/`DELETE` 一律 405,`ServiceProviderConfig` 中也声明写能力 unsupported(排序同样 unsupported,`list()` 固定按 `sub` 升序)。
+- **鉴权**:统一使用服务令牌 `SSO_SCIM_TOKEN`(`Authorization: Bearer <令牌>`,常量时间比较)。未配置令牌时所有 SCIM 请求返回 503;令牌缺失或错误返回 401。限流 60 次/分钟/IP,且**限流最先执行**:401/405/503 同样计数,超限统一返回 429(`Retry-After: 60`),不再继续鉴权与写审计。
+- **只支持两种过滤器**:`userName eq "..."` 与 `externalId eq "..."`(值须用双引号包裹,精确匹配、大小写敏感,不做通配);其他过滤器语法返回 SCIM 400 `invalidFilter`。不带 `filter` 时返回全量,由 `startIndex`(1 基,默认 1)与 `count`(默认 100,上限 500)分页。
+- **字段映射**:`id` / `userName` / `externalId` 均为工号(`sub`);`name.formatted` 与 `displayName` 为姓名;`active = status === 'active'`(未知或缺失的 status 视为停用);企业扩展 `urn:ietf:params:scim:schemas:extension:enterprise:2.0:User` 下 `employeeNumber` 为工号、`department` 为部门(`dept`);`emails` / `phoneNumbers` 仅在目录中存在对应属性时输出。目录里 `sub` 为空或重复的条目会被丢弃并告警(重复保留首条)。
+- **部署前必查数据源**:`FILE_USERS_PATH` 指向的文件不存在时服务**仍会正常启动**,但 `/scim/v2/Users` 会返回 500「目录读取失败」。上线前必须确认该路径已有真实用户数据(或改用 LDAP,配置 `LDAP_URL` 等变量)。
 
 ## 测试
 
 ```bash
 npm run typecheck   # tsc --noEmit
-npm test            # 单元测试(111 个用例)
-npm run test:smoke  # 端到端烟测(145 条断言),需 test/fixtures/clients.json 与 test/data/users.json 夹具
+npm test            # 单元测试(200 个用例)
+npm run test:smoke  # 端到端烟测(171 条断言),需 test/fixtures/clients.json 与 test/data/users.json 夹具
 ```
 
-烟测会在本地拉起 mock 钉钉与 SSO 进程,覆盖:密码登录、扫码登录、会话确认页与换账号(continue/switch、`prompt=login`/`none`/`login none`)、事务一次性(同 tx 重复与并发)、CSRF 会话绑定(跨会话重放被拒)、无会话 POST 回登录页、密码激活、禁用账号扫码被拒、授权码一次性、登出、refresh token 轮换与复用拒绝、refresh 绝对上限、access/id token TTL(含环境变量覆盖)、改密后 refresh token 与其它端会话的吊销、token-exchange(discovery 声明/白名单/篡改/受众不符/TTL/claim 继承/审计)、公共客户端 + PKCE(缺 challenge 拒绝/无 secret 换 token/缺与错 verifier 拒绝/refresh/交换)、自助重置(两步表单/验证码邮件捕获/错码与密码不一致/重置后旧密码与旧 refresh token 失效/枚举防护)、个人页退出登录与使用其他账号(撤销 refresh token 与否、跨会话 CSRF 拒绝)。
+烟测会在本地拉起 mock 钉钉与 SSO 进程,覆盖:SCIM 只读目录(服务令牌鉴权 401/503、分页、`userName`/`externalId` 精确过滤、只读 405、畸形路径编码 400)、密码登录、扫码登录、会话确认页与换账号(continue/switch、`prompt=login`/`none`/`login none`)、事务一次性(同 tx 重复与并发)、CSRF 会话绑定(跨会话重放被拒)、无会话 POST 回登录页、密码激活、禁用账号扫码被拒、授权码一次性、登出、refresh token 轮换与复用拒绝、refresh 绝对上限、access/id token TTL(含环境变量覆盖)、改密后 refresh token 与其它端会话的吊销、token-exchange(discovery 声明/白名单/篡改/受众不符/TTL/claim 继承/审计)、公共客户端 + PKCE(缺 challenge 拒绝/无 secret 换 token/缺与错 verifier 拒绝/refresh/交换)、自助重置(两步表单/验证码邮件捕获/错码与密码不一致/重置后旧密码与旧 refresh token 失效/枚举防护)、个人页退出登录与使用其他账号(撤销 refresh token 与否、跨会话 CSRF 拒绝)。

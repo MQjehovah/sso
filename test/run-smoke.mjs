@@ -15,8 +15,8 @@ const SSO_TTL_PORT = 18092
 const MOCK_PORT = 19080
 const SSO = `http://127.0.0.1:${SSO_PORT}`
 const REDIRECT_URI = 'http://127.0.0.1:19990/cb'
-/** SCIM 服务令牌:spawn 时注入 SSO_SCIM_TOKEN,断言侧用同一常量发请求 */
-const SSO_SCIM_TOKEN = 'test-scim-token'
+/** SCIM 服务令牌:spawn 时注入 SSO_SCIM_TOKEN,断言侧用同一常量发请求(须 ≥16 字符,短于 16 会被 config 按误配处理成 503) */
+const SSO_SCIM_TOKEN = 'test-scim-token-0123456789'
 
 let passed = 0
 let failed = 0
@@ -268,6 +268,10 @@ async function main() {
     const scimFilter = await rScimFilter.json()
     assert('SCIM filter userName eq "10001" → 恰 1 条', rScimFilter.status === 200 && scimFilter.totalResults === 1 && scimFilter.Resources?.[0]?.userName === '10001')
 
+    const rScimExternalId = await scimGet(`/scim/v2/Users?filter=${encodeURIComponent('externalId eq "10001"')}`, scimAuth)
+    const scimExternalId = await rScimExternalId.json()
+    assert('SCIM filter externalId eq "10001" → 恰 1 条', rScimExternalId.status === 200 && scimExternalId.totalResults === 1 && scimExternalId.Resources?.[0]?.externalId === '10001')
+
     const rScimWildcard = await scimGet(`/scim/v2/Users?filter=${encodeURIComponent('userName eq "*"')}`, scimAuth)
     const scimWildcard = await rScimWildcard.json()
     assert('SCIM 过滤器中的 * 不当通配符(200 且 totalResults=0)', rScimWildcard.status === 200 && scimWildcard.totalResults === 0)
@@ -284,6 +288,10 @@ async function main() {
     assert('SCIM 按 id 取用户 10001 → 200', rScimOne.status === 200 && (await rScimOne.json()).userName === '10001')
     const rScimMissing = await scimGet('/scim/v2/Users/99999', scimAuth)
     assert('SCIM 不存在的用户 → 404', rScimMissing.status === 404)
+
+    // 回归:路由只传原始片段、由 handler 解码。若路由层再 decodeURIComponent 一次,畸形百分号会抛成 HTML 500
+    const rScimBadIdEncoding = await scimGet('/scim/v2/Users/%', scimAuth)
+    assert('SCIM 路径畸形百分号 → 400(路由不重复解码)', rScimBadIdEncoding.status === 400)
 
     const rScimConfig = await scimGet('/scim/v2/ServiceProviderConfig', scimAuth)
     const scimConfig = await rScimConfig.json()

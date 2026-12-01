@@ -68,6 +68,8 @@ export function toScimUser(u: DirectoryUser, baseUrl: string): ScimUserResource 
     userName: u.sub,
     name: { formatted: u.name },
     displayName: u.name,
+    // 只有明确的 'active' 才算启用:未知/缺失状态按离职处理,比 `!== 'disabled'` 更安全
+    // (拼错的状态值、旧目录的 null 都不会被误当成在职账号)
     active: u.status === 'active',
     meta: { resourceType: 'User', location: `${base}/scim/v2/Users/${encodeURIComponent(u.sub)}` },
     [SCIM_ENTERPRISE_SCHEMA]: { employeeNumber: u.sub, department: u.dept }
@@ -139,9 +141,20 @@ function json(res: ServerResponse, status: number, payload: unknown, headers?: R
   res.end(JSON.stringify(payload))
 }
 
-/** SCIM 错误响应体(status 按规范用字符串) */
-function scimError(res: ServerResponse, status: number, detail: string, headers?: Record<string, string>): void {
-  json(res, status, { schemas: [SCIM_ERROR_SCHEMA], status: String(status), detail }, headers)
+/** SCIM 错误响应体(status 按规范用字符串);scimType 仅在 invalidFilter 等场景出现 */
+function scimError(
+  res: ServerResponse,
+  status: number,
+  detail: string,
+  opts: { headers?: Record<string, string>; scimType?: string } = {}
+): void {
+  const body: { schemas: string[]; status: string; scimType?: string; detail: string } = {
+    schemas: [SCIM_ERROR_SCHEMA],
+    status: String(status),
+    ...(opts.scimType ? { scimType: opts.scimType } : {}),
+    detail
+  }
+  json(res, status, body, opts.headers)
 }
 
 /**
@@ -162,8 +175,17 @@ export function checkServiceToken(header: string | undefined, expected: string):
   return timingSafeEqual(given, expectedBuf) ? 'ok' : 'missing'
 }
 
-/** 统一前置检查:令牌 → 方法 → 限流;已写出响应时返回 true */
+/**
+ * 统一前置检查:限流 → 令牌 → 方法;已写出响应时返回 true。
+ * 限流必须最先:放在令牌/方法之后会让 401/405/503 全部绕过限流,
+ * 且每个被拒请求都同步写一次审计(探测者可用无效令牌把磁盘刷爆)。
+ */
 function preflight(req: IncomingMessage, res: ServerResponse, ip: string): boolean {
+  if (!rateLimit(`scim:${ip}`, 60, 60_000)) {
+    audit({ event: 'scim_users', ok: false, ip, detail: '请求过于频繁' })
+    scimError(res, 429, '请求过于频繁,请稍后再试', { headers: { 'Retry-After': '60' } })
+    return true
+  }
   const state = checkServiceToken(req.headers.authorization, config.scimToken)
   if (state === 'disabled') {
     audit({ event: 'scim_users', ok: false, ip, detail: 'SCIM 未启用(未配置 SSO_SCIM_TOKEN)' })
@@ -172,18 +194,13 @@ function preflight(req: IncomingMessage, res: ServerResponse, ip: string): boole
   }
   if (state === 'missing') {
     audit({ event: 'scim_users', ok: false, ip, detail: '服务令牌缺失或无效' })
-    scimError(res, 401, '缺少或无效的服务令牌', { 'WWW-Authenticate': 'Bearer realm="scim"' })
+    scimError(res, 401, '缺少或无效的服务令牌', { headers: { 'WWW-Authenticate': 'Bearer realm="scim"' } })
     return true
   }
   // 只读:除 GET 外一律 405(HEAD/POST/PUT/PATCH/DELETE 都不放行)
   if (req.method !== 'GET') {
     audit({ event: 'scim_users', ok: false, ip, detail: `不支持的方法:${req.method ?? ''}` })
-    scimError(res, 405, 'SCIM 只读接口仅支持 GET', { Allow: 'GET' })
-    return true
-  }
-  if (!rateLimit(`scim:${ip}`, 60, 60_000)) {
-    audit({ event: 'scim_users', ok: false, ip, detail: '请求过于频繁' })
-    scimError(res, 429, '请求过于频繁,请稍后再试')
+    scimError(res, 405, 'SCIM 只读接口仅支持 GET', { headers: { Allow: 'GET' } })
     return true
   }
   return false
@@ -200,7 +217,8 @@ export async function handleScimServiceProviderConfig(req: IncomingMessage, res:
     bulk: { supported: false, maxOperations: 0, maxPayloadSize: 0 },
     filter: { supported: true, maxResults: 500 },
     changePassword: { supported: false },
-    sort: { supported: true },
+    // 未实现 sortBy/排序参数:声明 unsupported,避免客户端按 supported 传 sortBy 后被静默忽略
+    sort: { supported: false },
     etag: { supported: false },
     authenticationSchemes: [{ type: 'oauthbearertoken', name: 'Service Token', primary: true }]
   })
@@ -222,15 +240,12 @@ export async function handleScimUsers(req: IncomingMessage, res: ServerResponse,
       return
     }
     audit({ event: 'scim_users', ok: false, ip, detail: `不支持的过滤器:${err.message}` })
-    json(res, 400, {
-      schemas: [SCIM_ERROR_SCHEMA],
-      status: '400',
-      scimType: 'invalidFilter',
-      detail: '不支持的过滤器语法,仅支持 userName/externalId eq'
-    })
+    scimError(res, 400, '不支持的过滤器语法,仅支持 userName/externalId eq', { scimType: 'invalidFilter' })
     return
   }
 
+  // parseFilter 的结果落成 const:let filter 在箭头函数闭包里会丢失非空收窄(TS),
+  // 别名同时表明它是"精确匹配"用的过滤器(attribute 可为 userName/externalId,值都对应 sub)
   const exact = filter
   try {
     const users = await directory.list()

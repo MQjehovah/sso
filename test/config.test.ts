@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..')
-const MANAGED = ['SSO_ACCESS_TOKEN_TTL_SECONDS', 'SSO_ID_TOKEN_TTL_SECONDS', 'SSO_KEY_RETIRE_AFTER_HOURS', 'SSO_EXCHANGE_TTL']
+const MANAGED = ['SSO_ACCESS_TOKEN_TTL_SECONDS', 'SSO_ID_TOKEN_TTL_SECONDS', 'SSO_KEY_RETIRE_AFTER_HOURS', 'SSO_EXCHANGE_TTL', 'SSO_SCIM_TOKEN']
 
 /**
  * config.ts 是模块单例,导入即求值,无法在同一进程里测多组环境变量。
@@ -78,3 +78,20 @@ test('SSO_EXCHANGE_TTL 非数字快速失败且错误信息含变量名', () => 
   assert.notEqual(r.status, 0)
   assert.match(r.stderr, /SSO_EXCHANGE_TTL/)
 })
+
+test('SSO_SCIM_TOKEN 过短(误配)按未配置处理并告警', () => {
+  const r = readConfig({ SSO_SCIM_TOKEN: '1' }, 'm.config.scimToken')
+  assert.equal(r.status, 0, r.stderr)
+  assert.equal(r.stdout.trim(), '')
+  assert.match(r.stderr, /SSO_SCIM_TOKEN/)
+  assert.match(r.stderr, /16/)
+})
+
+test('SSO_SCIM_TOKEN 长度达标时原样生效(去首尾空白)', () => {
+  const token = 'a'.repeat(16)
+  const r = readConfig({ SSO_SCIM_TOKEN: `  ${token}  ` }, 'm.config.scimToken')
+  assert.equal(r.status, 0, r.stderr)
+  assert.equal(r.stdout.trim(), token)
+  assert.doesNotMatch(r.stderr, /SSO_SCIM_TOKEN/)
+})
+

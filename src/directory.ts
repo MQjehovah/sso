@@ -61,6 +61,36 @@ function sortBySub(users: Array<DirectoryUser | null>): DirectoryUser[] {
     .sort((x, y) => (x.sub < y.sub ? -1 : x.sub > y.sub ? 1 : 0))
 }
 
+/**
+ * 目录结果清洗:
+ * - 丢掉 sub 为空/纯空白的条目(空身份会变成 id/userName 都是空串的 SCIM 资源,下游无法对账);
+ * - 按 sub 去重,保留首条(重复工号会让分页总数与按 id 查询都出现歧义)。
+ * 两者都是 LDAP/文件目录的脏数据常态,丢弃条数用 console.warn 记录,便于运维发现数据源问题。
+ */
+export function normalizeUsers(users: Array<DirectoryUser | null>): DirectoryUser[] {
+  const kept: DirectoryUser[] = []
+  const seen = new Set<string>()
+  let emptySub = 0
+  let duplicated = 0
+  for (const u of users) {
+    if (u === null) continue
+    // JSON 目录里缺字段时 sub 可能是 undefined,按空处理(否则 .trim() 会让整个 list() 抛错)
+    if (String(u.sub ?? '').trim() === '') {
+      emptySub++
+      continue
+    }
+    if (seen.has(u.sub)) {
+      duplicated++
+      continue
+    }
+    seen.add(u.sub)
+    kept.push(u)
+  }
+  if (emptySub > 0) console.warn(`[directory] 已忽略 ${emptySub} 条 sub 为空的目录条目`)
+  if (duplicated > 0) console.warn(`[directory] 已忽略 ${duplicated} 条 sub 重复的目录条目(保留首条)`)
+  return kept
+}
+
 export interface LdapAttrs {
   sub: string
   name: string
@@ -123,8 +153,10 @@ class LdapDirectory implements DirectoryProvider {
         paged: { pageSize: 500 }
       })
       return sortBySub(
-        searchEntries.map((e) =>
-          applyProfileOverrides(mapLdapEntry(e as unknown as Record<string, unknown>, a, this.ldap.statusDisabledFlag))
+        normalizeUsers(
+          searchEntries.map((e) =>
+            applyProfileOverrides(mapLdapEntry(e as unknown as Record<string, unknown>, a, this.ldap.statusDisabledFlag))
+          )
         )
       )
     } finally {
@@ -189,7 +221,7 @@ export class FileDirectory implements DirectoryProvider {
         dn: u.dn
       })
     )
-    return sortBySub(users.map((u) => applyProfileOverrides(u)))
+    return sortBySub(normalizeUsers(users.map((u) => applyProfileOverrides(u))))
   }
 }
 

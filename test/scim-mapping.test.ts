@@ -1,7 +1,21 @@
-import { test } from 'node:test'
+import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
-import { toScimUser, toScimList, parsePagination, parseFilter, ScimFilterError, SCIM_ENTERPRISE_SCHEMA, SCIM_ERROR_SCHEMA, checkServiceToken, handleScimUser } from '../src/scim.ts'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import type { DirectoryUser } from '../src/directory.ts'
+
+// audit() 会追加写 ${SSO_DATA_DIR}/audit.jsonl;先定死临时目录,再动态导入 scim.ts
+// (config.dataDir 与 audit.ts 的 auditPath 都是导入时求值,静态 import 会污染仓库 ./data)。
+const dataDir = mkdtempSync(join(tmpdir(), 'sso-scim-unit-'))
+process.env.SSO_DATA_DIR = dataDir
+const {
+  toScimUser, toScimList, parsePagination, parseFilter, ScimFilterError,
+  SCIM_ENTERPRISE_SCHEMA, SCIM_ERROR_SCHEMA, checkServiceToken,
+  handleScimUser, handleScimUsers
+} = await import('../src/scim.ts')
+
+after(() => rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }))
 
 const BASE = 'https://sso.company.internal'
 const 张三: DirectoryUser = { sub: '10001', name: '张三', dept: '平台组', email: 'a@b.c', mobile: '13800000001', dingtalkUserId: '10001', status: 'active' }
@@ -190,18 +204,38 @@ function fakeRes(): {
   return cap
 }
 
-test('handleScimUser:畸形百分号路径返回 400 SCIM 错误体,而不是 HTML 500', async () => {
+/** 最小 fake IncomingMessage:SCIM 处理函数只读 method / headers / socket.remoteAddress */
+function fakeReq(opts: { method?: string; authorization?: string; ip?: string } = {}): import('node:http').IncomingMessage {
+  const headers: Record<string, string> = {}
+  if (opts.authorization !== undefined) headers.authorization = opts.authorization
+  return {
+    method: opts.method ?? 'GET',
+    headers,
+    socket: { remoteAddress: opts.ip ?? '127.0.0.1' }
+  } as unknown as import('node:http').IncomingMessage
+}
+
+/** 单测用的合法服务令牌(≥16 字符,否则 config.scimToken 按误配处理成空串) */
+const TEST_TOKEN = 'unit-test-scim-token'
+
+/** 在测试期间临时改 SSO_SCIM_TOKEN,结束后恢复 */
+async function withToken(token: string | undefined, fn: () => Promise<void>): Promise<void> {
   const prev = process.env.SSO_SCIM_TOKEN
-  process.env.SSO_SCIM_TOKEN = 'tok'
+  if (token === undefined) delete process.env.SSO_SCIM_TOKEN
+  else process.env.SSO_SCIM_TOKEN = token
   try {
+    await fn()
+  } finally {
+    if (prev === undefined) delete process.env.SSO_SCIM_TOKEN
+    else process.env.SSO_SCIM_TOKEN = prev
+  }
+}
+
+test('handleScimUser:畸形百分号路径返回 400 SCIM 错误体,而不是 HTML 500', async () => {
+  await withToken(TEST_TOKEN, async () => {
     const cap = fakeRes()
-    const req = {
-      method: 'GET',
-      headers: { authorization: 'Bearer tok' },
-      socket: { remoteAddress: '127.0.0.1' }
-    }
     await handleScimUser(
-      req as unknown as import('node:http').IncomingMessage,
+      fakeReq({ authorization: `Bearer ${TEST_TOKEN}` }),
       cap.res,
       usersUrl(),
       '%'
@@ -211,8 +245,41 @@ test('handleScimUser:畸形百分号路径返回 400 SCIM 错误体,而不是 HT
     assert.ok(body.schemas.includes(SCIM_ERROR_SCHEMA), cap.body)
     assert.equal(body.status, '400')
     assert.ok(body.detail, cap.body)
-  } finally {
-    if (prev === undefined) delete process.env.SSO_SCIM_TOKEN
-    else process.env.SSO_SCIM_TOKEN = prev
-  }
+  })
 })
+
+test('handleScimUsers:未配置令牌 → 503(先于目录读取失败,不是 500)', async () => {
+  await withToken(undefined, async () => {
+    const cap = fakeRes()
+    // 工作目录下的 ./data/users.json 不存在:若 fail-closed 顺序错了,会先炸成 500
+    await handleScimUsers(fakeReq({ ip: '10.0.0.1' }), cap.res, usersUrl())
+    assert.equal(cap.status, 503)
+    const body = JSON.parse(cap.body) as { schemas: string[]; status: string }
+    assert.ok(body.schemas.includes(SCIM_ERROR_SCHEMA), cap.body)
+    assert.equal(body.status, '503')
+  })
+})
+
+test('handleScimUsers:限流先于令牌校验(超限后无令牌也返回 429 + Retry-After)', async () => {
+  await withToken(TEST_TOKEN, async () => {
+    const originalLog = console.log
+    console.log = () => {} // audit() 会逐条打日志,这里静音
+    try {
+      const ip = '10.255.255.99' // 独占 key,不与其它用例共享限流窗口
+      let last = fakeRes()
+      // 前 60 次(无令牌)应 401,第 61 次必须被限流拦在前面
+      for (let i = 0; i < 61; i++) {
+        last = fakeRes()
+        await handleScimUsers(fakeReq({ ip }), last.res, usersUrl())
+      }
+      assert.equal(last.status, 429)
+      assert.equal(String(last.headers['Retry-After']), '60')
+      const body = JSON.parse(last.body) as { schemas: string[]; status: string }
+      assert.ok(body.schemas.includes(SCIM_ERROR_SCHEMA), last.body)
+      assert.equal(body.status, '429')
+    } finally {
+      console.log = originalLog
+    }
+  })
+})
+

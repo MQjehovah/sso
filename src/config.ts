@@ -108,9 +108,17 @@ export const config = {
   },
   fileUsersPath: process.env.FILE_USERS_PATH ?? './data/users.json',
 
-  /** SCIM 只读目录接口的服务令牌;空串=未启用(接口返回 503) */
+  /**
+   * SCIM 只读目录接口的服务令牌;空串=未启用(接口返回 503)。
+   * 非空但短于 16 字符按误配处理(告警 + 视为未配置):防止把 '1' 之类的令牌配进内网就对外服务。
+   */
   get scimToken(): string {
-    return (process.env.SSO_SCIM_TOKEN ?? '').trim()
+    const token = (process.env.SSO_SCIM_TOKEN ?? '').trim()
+    if (token !== '' && token.length < 16) {
+      console.warn('[config] SSO_SCIM_TOKEN 长度不足 16,按未配置处理(SCIM 接口返回 503);请使用随机生成的足够长令牌')
+      return ''
+    }
+    return token
   },
 
   /**
