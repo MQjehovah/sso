@@ -15,6 +15,8 @@ const SSO_TTL_PORT = 18092
 const MOCK_PORT = 19080
 const SSO = `http://127.0.0.1:${SSO_PORT}`
 const REDIRECT_URI = 'http://127.0.0.1:19990/cb'
+/** SCIM 服务令牌:spawn 时注入 SSO_SCIM_TOKEN,断言侧用同一常量发请求 */
+const SSO_SCIM_TOKEN = 'test-scim-token'
 
 let passed = 0
 let failed = 0
@@ -233,11 +235,66 @@ async function main() {
     DINGTALK_API_BASE: `http://127.0.0.1:${MOCK_PORT}`,
     DINGTALK_OAPI_BASE: `http://127.0.0.1:${MOCK_PORT}`,
     DINGTALK_LOGIN_BASE: `http://127.0.0.1:${MOCK_PORT}/login`,
-    SSO_DINGTALK_REDIRECT_URI: `${SSO}/dingtalk/callback`
+    SSO_DINGTALK_REDIRECT_URI: `${SSO}/dingtalk/callback`,
+    SSO_SCIM_TOKEN: SSO_SCIM_TOKEN
   })
 
   try {
     assert('服务健康检查', await waitHealth(`${SSO}/healthz`))
+
+    // ---- SCIM 2.0 只读目录:服务令牌鉴权 / 分页 / 过滤 / 只读约束 ----
+    const scimAuth = { Authorization: `Bearer ${SSO_SCIM_TOKEN}` }
+    const scimGet = (path, headers) => fetch(`${SSO}${path}`, { headers })
+    // 员工条数以运行时 fixture 为准,不写死数字
+    const fixtureUsers = JSON.parse(readFileSync(new URL('./data/users.json', import.meta.url), 'utf-8'))
+
+    const rScimNoToken = await scimGet('/scim/v2/Users')
+    assert('SCIM 列表不带令牌 → 401', rScimNoToken.status === 401)
+    const rScimBadToken = await scimGet('/scim/v2/Users', { Authorization: 'Bearer wrong-scim-token' })
+    assert('SCIM 列表错误令牌 → 401', rScimBadToken.status === 401)
+
+    const rScimList = await scimGet('/scim/v2/Users', scimAuth)
+    const scimList = await rScimList.json()
+    assert('SCIM 列表正确令牌 → 200 且 totalResults 与目录一致', rScimList.status === 200 && scimList.totalResults === fixtureUsers.length)
+    assert('SCIM 列表首条 userName 为工号 10001', scimList.Resources?.[0]?.userName === '10001')
+    const scimDisabled = scimList.Resources?.find((u) => u.userName === '10002')
+    assert('SCIM 中禁用账号(10002) active=false', scimDisabled?.active === false)
+
+    const rScimPage = await scimGet('/scim/v2/Users?startIndex=2&count=1', scimAuth)
+    const scimPage = await rScimPage.json()
+    assert('SCIM 分页 startIndex=2&count=1 → 1 条且回显 startIndex=2', rScimPage.status === 200 && scimPage.Resources?.length === 1 && scimPage.startIndex === 2 && scimPage.itemsPerPage === 1)
+
+    const rScimFilter = await scimGet(`/scim/v2/Users?filter=${encodeURIComponent('userName eq "10001"')}`, scimAuth)
+    const scimFilter = await rScimFilter.json()
+    assert('SCIM filter userName eq "10001" → 恰 1 条', rScimFilter.status === 200 && scimFilter.totalResults === 1 && scimFilter.Resources?.[0]?.userName === '10001')
+
+    const rScimWildcard = await scimGet(`/scim/v2/Users?filter=${encodeURIComponent('userName eq "*"')}`, scimAuth)
+    const scimWildcard = await rScimWildcard.json()
+    assert('SCIM 过滤器中的 * 不当通配符(200 且 totalResults=0)', rScimWildcard.status === 200 && scimWildcard.totalResults === 0)
+
+    const rScimBadFilter = await scimGet(`/scim/v2/Users?filter=${encodeURIComponent('name eq "x"')}`, scimAuth)
+    const scimBadFilter = await rScimBadFilter.json()
+    assert('SCIM 不支持的过滤器属性 → 400 invalidFilter', rScimBadFilter.status === 400 && scimBadFilter.scimType === 'invalidFilter')
+
+    const rScimEmptyFilter = await scimGet('/scim/v2/Users?filter=', scimAuth)
+    const scimEmptyFilter = await rScimEmptyFilter.json()
+    assert('SCIM 空过滤器不宽容 → 400 invalidFilter', rScimEmptyFilter.status === 400 && scimEmptyFilter.scimType === 'invalidFilter')
+
+    const rScimOne = await scimGet('/scim/v2/Users/10001', scimAuth)
+    assert('SCIM 按 id 取用户 10001 → 200', rScimOne.status === 200 && (await rScimOne.json()).userName === '10001')
+    const rScimMissing = await scimGet('/scim/v2/Users/99999', scimAuth)
+    assert('SCIM 不存在的用户 → 404', rScimMissing.status === 404)
+
+    const rScimConfig = await scimGet('/scim/v2/ServiceProviderConfig', scimAuth)
+    const scimConfig = await rScimConfig.json()
+    assert('SCIM ServiceProviderConfig → 200 且 patch.supported=false', rScimConfig.status === 200 && scimConfig.patch?.supported === false)
+
+    const rScimPost = await fetch(`${SSO}/scim/v2/Users`, {
+      method: 'POST',
+      headers: { ...scimAuth, 'Content-Type': 'application/scim+json' },
+      body: '{}'
+    })
+    assert('SCIM 写操作 POST → 405(只读)', rScimPost.status === 405)
 
     // T1 discovery + jwks
     const configuration = await oidc.discovery(new URL(SSO), 'test-web', 'test-secret', undefined, {
