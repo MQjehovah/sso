@@ -28,6 +28,8 @@ export interface DirectoryProvider {
   findByIdentifier(id: string): Promise<DirectoryUser | null>
   /** 按邮箱查询(钉钉登录兜底匹配; 大小写不敏感) */
   findByMail(mail: string): Promise<DirectoryUser | null>
+  /** 全量员工(SCIM 同步用):按 sub 升序,不含密码材料 */
+  list(): Promise<DirectoryUser[]>
 }
 
 /**
@@ -50,6 +52,13 @@ export function applyProfileOverrides(
     mobile: nonEmpty(o.mobile) ?? user.mobile,
     dingtalkUserId: nonEmpty(o.dingtalkUserId) ?? user.dingtalkUserId
   }
+}
+
+/** 按 sub 升序(分页游标依赖稳定顺序);顺带去掉 null(applyProfileOverrides 的返回类型) */
+function sortBySub(users: Array<DirectoryUser | null>): DirectoryUser[] {
+  return users
+    .filter((u): u is DirectoryUser => u !== null)
+    .sort((x, y) => (x.sub < y.sub ? -1 : x.sub > y.sub ? 1 : 0))
 }
 
 export interface LdapAttrs {
@@ -101,6 +110,28 @@ class LdapDirectory implements DirectoryProvider {
     return applyProfileOverrides(await this.search(`(${this.ldap.attrs.mail}=${escapeFilter(m)})`))
   }
 
+  async list(): Promise<DirectoryUser[]> {
+    const client = new Client({ url: this.ldap.url })
+    const a = this.ldap.attrs
+    try {
+      await client.bind(this.ldap.bindDn, this.ldap.bindPassword)
+      // 只取有工号的条目;paged 让 ldapts 自动翻页取回全量(不能只取第一条)
+      const { searchEntries } = await client.search(this.ldap.peopleBase, {
+        scope: 'sub',
+        filter: `(${a.sub}=*)`,
+        attributes: [a.sub, a.name, 'cn', a.dept, a.mobile, a.mail, a.dingtalk, a.status],
+        paged: { pageSize: 500 }
+      })
+      return sortBySub(
+        searchEntries.map((e) =>
+          applyProfileOverrides(mapLdapEntry(e as unknown as Record<string, unknown>, a, this.ldap.statusDisabledFlag))
+        )
+      )
+    } finally {
+      await client.unbind().catch(() => {})
+    }
+  }
+
   private async search(filter: string): Promise<DirectoryUser | null> {
     const client = new Client({ url: this.ldap.url })
     const a = this.ldap.attrs
@@ -124,7 +155,7 @@ interface FileUser extends DirectoryUser {
   passwordHash?: string
 }
 
-class FileDirectory implements DirectoryProvider {
+export class FileDirectory implements DirectoryProvider {
   private users(): FileUser[] {
     // 每次读盘:烟测中途可修改用户状态(如离职禁用)
     return JSON.parse(readFileSync(config.fileUsersPath, 'utf-8'))
@@ -142,6 +173,23 @@ class FileDirectory implements DirectoryProvider {
     const m = (mail ?? '').trim().toLowerCase()
     if (!m) return null
     return applyProfileOverrides(this.users().find((u) => (u.email ?? '').toLowerCase() === m) ?? null)
+  }
+
+  async list(): Promise<DirectoryUser[]> {
+    // 逐字段构造:passwordHash 仅用于本地密码校验,绝不出目录
+    const users = this.users().map(
+      (u): DirectoryUser => ({
+        sub: u.sub,
+        name: u.name,
+        dept: u.dept,
+        email: u.email,
+        mobile: u.mobile,
+        dingtalkUserId: u.dingtalkUserId,
+        status: u.status,
+        dn: u.dn
+      })
+    )
+    return sortBySub(users.map((u) => applyProfileOverrides(u)))
   }
 }
 
