@@ -50,6 +50,8 @@ const FILTER_RE = /^(userName|externalId)\s+eq\s+"([^"\\]*)"$/i
 /**
  * 单个用户 → SCIM User 资源。
  * id/userName/externalId 统一取 sub(工号),便于下游按任一标识对账。
+ * location 里的 sub 做 URL 编码,与路由侧 handleScimUser 的 decodeURIComponent 配对
+ * (sub 含 / % 空格等字符时 location 才合法)。
  * 无邮箱/手机号时不输出对应字段(SCIM 客户端按"键不存在"判断,而不是空数组)。
  */
 export function toScimUser(u: DirectoryUser, baseUrl: string): ScimUserResource {
@@ -62,7 +64,7 @@ export function toScimUser(u: DirectoryUser, baseUrl: string): ScimUserResource 
     name: { formatted: u.name },
     displayName: u.name,
     active: u.status === 'active',
-    meta: { resourceType: 'User', location: `${base}/scim/v2/Users/${u.sub}` },
+    meta: { resourceType: 'User', location: `${base}/scim/v2/Users/${encodeURIComponent(u.sub)}` },
     [SCIM_ENTERPRISE_SCHEMA]: { employeeNumber: u.sub, department: u.dept }
   }
   if (u.email) r.emails = [{ value: u.email, primary: true }]

@@ -62,6 +62,11 @@ test('toScimUser:baseUrl 尾部斜杠不会拼出双斜杠', () => {
   assert.equal(r.meta.location, 'https://sso.company.internal/scim/v2/Users/10001')
 })
 
+test('toScimUser:location 里的 sub 做 URL 编码(路由侧再 decodeURIComponent)', () => {
+  const r = toScimUser({ ...张三, sub: 'a/b' }, BASE)
+  assert.ok(r.meta.location.endsWith('/Users/a%2Fb'), r.meta.location)
+})
+
 test('toScimUser:有邮箱/手机号时各返回一个 primary 值', () => {
   const r = toScimUser(张三, BASE)
   assert.deepEqual(r.emails, [{ value: 'a@b.c', primary: true }])
