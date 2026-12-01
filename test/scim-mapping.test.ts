@@ -1,6 +1,6 @@
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { DirectoryUser } from '../src/directory.ts'
@@ -250,8 +250,9 @@ test('handleScimUser:畸形百分号路径返回 400 SCIM 错误体,而不是 HT
 
 test('handleScimUsers:未配置令牌 → 503(先于目录读取失败,不是 500)', async () => {
   await withToken(undefined, async () => {
+    // 显式钉住前提:目录文件确实不存在,否则这条用例证明不了「503 先于目录读取失败」
+    assert.equal(existsSync('./data/users.json'), false)
     const cap = fakeRes()
-    // 工作目录下的 ./data/users.json 不存在:若 fail-closed 顺序错了,会先炸成 500
     await handleScimUsers(fakeReq({ ip: '10.0.0.1' }), cap.res, usersUrl())
     assert.equal(cap.status, 503)
     const body = JSON.parse(cap.body) as { schemas: string[]; status: string }
@@ -260,23 +261,70 @@ test('handleScimUsers:未配置令牌 → 503(先于目录读取失败,不是 50
   })
 })
 
-test('handleScimUsers:限流先于令牌校验(超限后无令牌也返回 429 + Retry-After)', async () => {
+/** 读临时审计文件,统计指定 IP 的「请求过于频繁」条数(验证 429 审计节流) */
+function rateLimitedAuditCount(ip: string): number {
+  const path = join(dataDir, 'audit.jsonl')
+  if (!existsSync(path)) return 0
+  return readFileSync(path, 'utf-8')
+    .split('\n')
+    .filter((line) => line !== '')
+    .map((line) => JSON.parse(line) as { ip?: string; detail?: string })
+    .filter((e) => e.ip === ip && (e.detail ?? '').includes('请求过于频繁')).length
+}
+
+test('鉴权前 IP 桶只挡洪泛:300 次/分钟,第 301 次才 429', async () => {
   await withToken(TEST_TOKEN, async () => {
     const originalLog = console.log
     console.log = () => {} // audit() 会逐条打日志,这里静音
     try {
-      const ip = '10.255.255.99' // 独占 key,不与其它用例共享限流窗口
-      let last = fakeRes()
-      // 前 60 次(无令牌)应 401,第 61 次必须被限流拦在前面
-      for (let i = 0; i < 61; i++) {
-        last = fakeRes()
-        await handleScimUsers(fakeReq({ ip }), last.res, usersUrl())
+      const ip = '10.255.255.41' // 独占 key,不与其它用例共享限流窗口
+      // 300 次内只受洪泛桶约束,之后仍走令牌校验(无令牌)→ 401
+      for (let i = 0; i < 300; i++) {
+        const cap = fakeRes()
+        await handleScimUsers(fakeReq({ ip }), cap.res, usersUrl())
+        assert.equal(cap.status, 401, `第 ${i + 1} 次未鉴权请求应仍为 401`)
       }
-      assert.equal(last.status, 429)
-      assert.equal(String(last.headers['Retry-After']), '60')
-      const body = JSON.parse(last.body) as { schemas: string[]; status: string }
-      assert.ok(body.schemas.includes(SCIM_ERROR_SCHEMA), last.body)
+      const over = fakeRes()
+      await handleScimUsers(fakeReq({ ip }), over.res, usersUrl())
+      assert.equal(over.status, 429)
+      assert.equal(String(over.headers['Retry-After']), '60')
+      const body = JSON.parse(over.body) as { schemas: string[]; status: string }
+      assert.ok(body.schemas.includes(SCIM_ERROR_SCHEMA), over.body)
       assert.equal(body.status, '429')
+    } finally {
+      console.log = originalLog
+    }
+  })
+})
+
+test('两级桶隔离:未鉴权流量不吃合法令牌配额;429 审计每 IP 每窗口只记 1 条', async () => {
+  const quotaToken = 'unit-test-scim-token-quota' // 独占令牌哈希桶
+  await withToken(quotaToken, async () => {
+    const originalLog = console.log
+    console.log = () => {}
+    try {
+      const ip = '10.255.255.42'
+      // 1) 未鉴权流量(未触发 300 的洪泛阈值):只影响 IP 桶,不碰令牌配额
+      for (let i = 0; i < 59; i++) {
+        const cap = fakeRes()
+        await handleScimUsers(fakeReq({ ip }), cap.res, usersUrl())
+        assert.equal(cap.status, 401)
+      }
+      // 2) 合法令牌仍有完整的 60 次配额(目录读取失败会落 500,与限流无关,只断言不是 429)
+      for (let i = 0; i < 60; i++) {
+        const cap = fakeRes()
+        await handleScimUsers(fakeReq({ ip, authorization: `Bearer ${quotaToken}` }), cap.res, usersUrl())
+        assert.notEqual(cap.status, 429, `第 ${i + 1} 次合法请求不应被限流`)
+      }
+      // 3) 第 61 次起 429;继续刷仍是 429(不消耗令牌桶,只写一条审计)
+      for (let i = 0; i < 4; i++) {
+        const cap = fakeRes()
+        await handleScimUsers(fakeReq({ ip, authorization: `Bearer ${quotaToken}` }), cap.res, usersUrl())
+        assert.equal(cap.status, 429)
+        assert.equal(String(cap.headers['Retry-After']), '60')
+      }
+      // 4) 429 审计节流:该 IP 本窗口只应有一条「请求过于频繁」
+      assert.equal(rateLimitedAuditCount(ip), 1)
     } finally {
       console.log = originalLog
     }

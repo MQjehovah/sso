@@ -182,7 +182,8 @@ npm run key:prune       # 例:[keys] 已退休: ab12...
 IM(及其他下游系统)通过 SCIM 2.0 增量对账员工目录。实现要点:
 
 - **只读**:仅支持 `GET`;`POST`/`PUT`/`PATCH`/`DELETE` 一律 405,`ServiceProviderConfig` 中也声明写能力 unsupported(排序同样 unsupported,`list()` 固定按 `sub` 升序)。
-- **鉴权**:统一使用服务令牌 `SSO_SCIM_TOKEN`(`Authorization: Bearer <令牌>`,常量时间比较)。未配置令牌时所有 SCIM 请求返回 503;令牌缺失或错误返回 401。限流 60 次/分钟/IP,且**限流最先执行**:401/405/503 同样计数,超限统一返回 429(`Retry-After: 60`),不再继续鉴权与写审计。
+- **鉴权**:统一使用服务令牌 `SSO_SCIM_TOKEN`(`Authorization: Bearer <令牌>`,常量时间比较)。未配置令牌时所有 SCIM 请求返回 503;令牌缺失或错误返回 401。
+- **限流(两级桶,勿合并)**:鉴权前按客户端 IP 挡洪泛(300 次/分钟/IP;`SSO_TRUST_PROXY` 关闭且前置反代时全公司共用一个 IP,所以这一级只防洪水、不承担业务配额);鉴权通过后按**令牌的哈希**计真实配额(60 次/分钟/令牌),与任何未鉴权流量完全隔离(否则外人每分钟 60 个无效请求就能饿死合法 IM 的同步)。超限统一返回 429(`Retry-After: 60`);429 审计**每 IP 每分钟最多记一条**(`audit()` 是同步写,不节流会成为放大攻击面)。
 - **只支持两种过滤器**:`userName eq "..."` 与 `externalId eq "..."`(值须用双引号包裹,精确匹配、大小写敏感,不做通配);其他过滤器语法返回 SCIM 400 `invalidFilter`。不带 `filter` 时返回全量,由 `startIndex`(1 基,默认 1)与 `count`(默认 100,上限 500)分页。
 - **字段映射**:`id` / `userName` / `externalId` 均为工号(`sub`);`name.formatted` 与 `displayName` 为姓名;`active = status === 'active'`(未知或缺失的 status 视为停用);企业扩展 `urn:ietf:params:scim:schemas:extension:enterprise:2.0:User` 下 `employeeNumber` 为工号、`department` 为部门(`dept`);`emails` / `phoneNumbers` 仅在目录中存在对应属性时输出。目录里 `sub` 为空或重复的条目会被丢弃并告警(重复保留首条)。
 - **部署前必查数据源**:`FILE_USERS_PATH` 指向的文件不存在时服务**仍会正常启动**,但 `/scim/v2/Users` 会返回 500「目录读取失败」。上线前必须确认该路径已有真实用户数据(或改用 LDAP,配置 `LDAP_URL` 等变量)。
@@ -191,8 +192,8 @@ IM(及其他下游系统)通过 SCIM 2.0 增量对账员工目录。实现要点
 
 ```bash
 npm run typecheck   # tsc --noEmit
-npm test            # 单元测试(200 个用例)
+npm test            # 单元测试(202 个用例)
 npm run test:smoke  # 端到端烟测(171 条断言),需 test/fixtures/clients.json 与 test/data/users.json 夹具
 ```
 
-烟测会在本地拉起 mock 钉钉与 SSO 进程,覆盖:SCIM 只读目录(服务令牌鉴权 401/503、分页、`userName`/`externalId` 精确过滤、只读 405、畸形路径编码 400)、密码登录、扫码登录、会话确认页与换账号(continue/switch、`prompt=login`/`none`/`login none`)、事务一次性(同 tx 重复与并发)、CSRF 会话绑定(跨会话重放被拒)、无会话 POST 回登录页、密码激活、禁用账号扫码被拒、授权码一次性、登出、refresh token 轮换与复用拒绝、refresh 绝对上限、access/id token TTL(含环境变量覆盖)、改密后 refresh token 与其它端会话的吊销、token-exchange(discovery 声明/白名单/篡改/受众不符/TTL/claim 继承/审计)、公共客户端 + PKCE(缺 challenge 拒绝/无 secret 换 token/缺与错 verifier 拒绝/refresh/交换)、自助重置(两步表单/验证码邮件捕获/错码与密码不一致/重置后旧密码与旧 refresh token 失效/枚举防护)、个人页退出登录与使用其他账号(撤销 refresh token 与否、跨会话 CSRF 拒绝)。
+烟测会在本地拉起 mock 钉钉与 SSO 进程,覆盖:SCIM 只读目录(服务令牌鉴权 401、列表 200 与 `totalResults`、分页、`userName`/`externalId` 精确过滤、只读 405、畸形路径编码 400、不存在用户 404;未配置令牌的 503 与限流分桶由单测覆盖,烟测只跑一个 SSO 实例)、密码登录、扫码登录、会话确认页与换账号(continue/switch、`prompt=login`/`none`/`login none`)、事务一次性(同 tx 重复与并发)、CSRF 会话绑定(跨会话重放被拒)、无会话 POST 回登录页、密码激活、禁用账号扫码被拒、授权码一次性、登出、refresh token 轮换与复用拒绝、refresh 绝对上限、access/id token TTL(含环境变量覆盖)、改密后 refresh token 与其它端会话的吊销、token-exchange(discovery 声明/白名单/篡改/受众不符/TTL/claim 继承/审计)、公共客户端 + PKCE(缺 challenge 拒绝/无 secret 换 token/缺与错 verifier 拒绝/refresh/交换)、自助重置(两步表单/验证码邮件捕获/错码与密码不一致/重置后旧密码与旧 refresh token 失效/枚举防护)、个人页退出登录与使用其他账号(撤销 refresh token 与否、跨会话 CSRF 拒绝)。

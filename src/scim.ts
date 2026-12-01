@@ -1,4 +1,4 @@
-import { timingSafeEqual } from 'node:crypto'
+import { createHash, timingSafeEqual } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { config } from './config.ts'
 import { audit } from './audit.ts'
@@ -166,24 +166,77 @@ function scimError(
 export function checkServiceToken(header: string | undefined, expected: string): 'ok' | 'missing' | 'disabled' {
   const want = expected.trim()
   if (want === '') return 'disabled'
-  // 认证方案大小写不敏感(RFC 6750),但必须带非空令牌
-  const m = /^Bearer\s+(\S+)$/i.exec((header ?? '').trim())
-  if (!m) return 'missing'
-  const given = Buffer.from(m[1], 'utf-8')
+  const givenToken = parseBearerToken(header)
+  if (givenToken === null) return 'missing'
+  const given = Buffer.from(givenToken, 'utf-8')
   const expectedBuf = Buffer.from(want, 'utf-8')
   if (given.length !== expectedBuf.length) return 'missing'
   return timingSafeEqual(given, expectedBuf) ? 'ok' : 'missing'
 }
 
+// ---- 两级限流:一级挡洪泛(鉴权前·按 IP),二级是真实配额(鉴权后·按令牌哈希) ----
+//
+// 绝不能合成一个桶:SSO_TRUST_PROXY 默认关闭时,后置反代场景下 clientIp() 恒为反代地址,
+// 全公司共用一个 IP。若未鉴权与已鉴权流量同桶,任何人每分钟 60 个无效请求就能把合法 IM
+// 的同步配额吃光(全公司永久 429)。因此:
+//   - 鉴权前只做「挡洪泛」:300 次/分钟/IP,阈值刻意远大于真实配额,不承担业务配额职责;
+//   - 鉴权通过后才计「真实配额」:60 次/分钟/令牌,与任何未鉴权流量完全隔离;
+//   - 503(未配置令牌)只有鉴权前这一级:此时不存在令牌,没有二级桶可分担。
+
+/** 鉴权前 IP 桶:只挡洪泛(反代场景下全公司共用一个 IP,阈值必须远大于真实配额) */
+const PREAUTH_LIMIT_PER_MIN = 300
+/** 鉴权后令牌桶:真实业务配额 */
+const AUTH_LIMIT_PER_MIN = 60
+/** 两级限流共用的窗口长度(429 的 Retry-After 与之一致) */
+const RATE_WINDOW_MS = 60_000
+
+/** 从 Authorization 头取 Bearer 令牌原文(checkServiceToken 与二级分桶共用同一份解析) */
+function parseBearerToken(header: string | undefined): string | null {
+  // 认证方案大小写不敏感(RFC 6750),但必须带非空令牌
+  const m = /^Bearer\s+(\S+)$/i.exec((header ?? '').trim())
+  return m ? m[1] : null
+}
+
+/** 二级桶的键:sha256(令牌) 前 16 个 hex 字符(不可逆,避免明文令牌进 Map/日志/内存 dump) */
+function tokenBucketKey(token: string): string {
+  return `scim:auth:${createHash('sha256').update(token, 'utf-8').digest('hex').slice(0, 16)}`
+}
+
 /**
- * 统一前置检查:限流 → 令牌 → 方法;已写出响应时返回 true。
- * 限流必须最先:放在令牌/方法之后会让 401/405/503 全部绕过限流,
- * 且每个被拒请求都同步写一次审计(探测者可用无效令牌把磁盘刷爆)。
+ * 429 审计节流:同一个 IP 同一个 60 秒窗口最多写一条。
+ * audit() 是 appendFileSync,而 429 正是最容易被刷的路径——不节流的话审计文件本身
+ * 就成了放大攻击面。值是「该 IP 最近一次写审计的窗口号」(epoch 分钟),
+ * Map 有界:条目达到上限时先清掉非当前窗口的项,仍满(单窗口 5000+ IP 的洪水)则整体清空。
+ */
+const RATE_AUDIT_MAX_ENTRIES = 5000
+const lastRateAuditWindow = new Map<string, number>()
+
+function auditRateLimited(ip: string, now: number): void {
+  const windowNo = Math.floor(now / RATE_WINDOW_MS)
+  if (lastRateAuditWindow.get(ip) === windowNo) return
+  if (lastRateAuditWindow.size >= RATE_AUDIT_MAX_ENTRIES) {
+    for (const [key, w] of lastRateAuditWindow) {
+      if (w !== windowNo) lastRateAuditWindow.delete(key)
+    }
+    if (lastRateAuditWindow.size >= RATE_AUDIT_MAX_ENTRIES) lastRateAuditWindow.clear()
+  }
+  lastRateAuditWindow.set(ip, windowNo)
+  audit({ event: 'scim_users', ok: false, ip, detail: '请求过于频繁' })
+}
+
+/** 429:审计按窗口节流,响应统一带 Retry-After */
+function rejectRateLimited(res: ServerResponse, ip: string): void {
+  auditRateLimited(ip, Date.now())
+  scimError(res, 429, '请求过于频繁,请稍后再试', { headers: { 'Retry-After': '60' } })
+}
+
+/**
+ * 统一前置检查:鉴权前 IP 洪泛桶 → 令牌/方法 → 鉴权后令牌配额桶;已写出响应时返回 true。
+ * 两级桶的分工与顺序见上方常量区注释,切勿合并成一个桶。
  */
 function preflight(req: IncomingMessage, res: ServerResponse, ip: string): boolean {
-  if (!rateLimit(`scim:${ip}`, 60, 60_000)) {
-    audit({ event: 'scim_users', ok: false, ip, detail: '请求过于频繁' })
-    scimError(res, 429, '请求过于频繁,请稍后再试', { headers: { 'Retry-After': '60' } })
+  if (!rateLimit(`scim:preauth:${ip}`, PREAUTH_LIMIT_PER_MIN, RATE_WINDOW_MS)) {
+    rejectRateLimited(res, ip)
     return true
   }
   const state = checkServiceToken(req.headers.authorization, config.scimToken)
@@ -201,6 +254,12 @@ function preflight(req: IncomingMessage, res: ServerResponse, ip: string): boole
   if (req.method !== 'GET') {
     audit({ event: 'scim_users', ok: false, ip, detail: `不支持的方法:${req.method ?? ''}` })
     scimError(res, 405, 'SCIM 只读接口仅支持 GET', { headers: { Allow: 'GET' } })
+    return true
+  }
+  // 已鉴权:用令牌哈希计真实配额。未鉴权流量在上面的 IP 桶已被拦下,永不进入这个桶
+  const token = parseBearerToken(req.headers.authorization) ?? ''
+  if (!rateLimit(tokenBucketKey(token), AUTH_LIMIT_PER_MIN, RATE_WINDOW_MS)) {
+    rejectRateLimited(res, ip)
     return true
   }
   return false

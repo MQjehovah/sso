@@ -55,6 +55,9 @@ function parseProfileOverrides(raw: string | undefined): Record<string, ProfileO
 
 let profileOverridesCache: Record<string, ProfileOverride> | undefined
 
+/** SSO_SCIM_TOKEN 误配置告警只打一次(getter 每个请求都会求值,不能按请求刷 stderr) */
+let scimTokenWarned = false
+
 export const config = {
   port: Number(process.env.SSO_PORT ?? 8091),
   /** 签发者标识与对外地址(生产如 https://sso.company.internal) */
@@ -115,7 +118,10 @@ export const config = {
   get scimToken(): string {
     const token = (process.env.SSO_SCIM_TOKEN ?? '').trim()
     if (token !== '' && token.length < 16) {
-      console.warn('[config] SSO_SCIM_TOKEN 长度不足 16,按未配置处理(SCIM 接口返回 503);请使用随机生成的足够长令牌')
+      if (!scimTokenWarned) {
+        scimTokenWarned = true
+        console.warn('[config] SSO_SCIM_TOKEN 长度不足 16,按未配置处理(SCIM 接口返回 503);请使用随机生成的足够长令牌')
+      }
       return ''
     }
     return token

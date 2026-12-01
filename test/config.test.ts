@@ -87,6 +87,16 @@ test('SSO_SCIM_TOKEN 过短(误配)按未配置处理并告警', () => {
   assert.match(r.stderr, /16/)
 })
 
+test('SSO_SCIM_TOKEN 过短只告警一次(避免按请求刷 stderr)', () => {
+  const r = readConfig(
+    { SSO_SCIM_TOKEN: '1' },
+    '[m.config.scimToken, m.config.scimToken, m.config.scimToken]'
+  )
+  assert.equal(r.status, 0, r.stderr)
+  assert.equal(r.stdout.trim(), '[ \'\', \'\', \'\' ]')
+  assert.equal(r.stderr.split('SSO_SCIM_TOKEN').length - 1, 1, r.stderr)
+})
+
 test('SSO_SCIM_TOKEN 长度达标时原样生效(去首尾空白)', () => {
   const token = 'a'.repeat(16)
   const r = readConfig({ SSO_SCIM_TOKEN: `  ${token}  ` }, 'm.config.scimToken')
