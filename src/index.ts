@@ -43,7 +43,7 @@ async function route(req: IncomingMessage, res: ServerResponse): Promise<void> {
   if (path === '/userinfo') return handleUserinfo(req, res)
   if (path === '/scim/v2/ServiceProviderConfig') return handleScimServiceProviderConfig(req, res)
   if (path === '/scim/v2/Users') return handleScimUsers(req, res, url)
-  if (path.startsWith('/scim/v2/Users/')) return handleScimUser(req, res, url, decodeURIComponent(path.slice('/scim/v2/Users/'.length)))
+  if (path.startsWith('/scim/v2/Users/')) return handleScimUser(req, res, url, path.slice('/scim/v2/Users/'.length))
   if (path === '/logout') return handleLogout(req, res, url)
   if (path === '/profile') return handleProfile(req, res)
   if (path === '/profile/password' && req.method === 'POST') return handleProfilePassword(req, res)

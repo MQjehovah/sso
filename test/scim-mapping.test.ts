@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { toScimUser, toScimList, parsePagination, parseFilter, ScimFilterError, SCIM_ENTERPRISE_SCHEMA, checkServiceToken } from '../src/scim.ts'
+import { toScimUser, toScimList, parsePagination, parseFilter, ScimFilterError, SCIM_ENTERPRISE_SCHEMA, SCIM_ERROR_SCHEMA, checkServiceToken, handleScimUser } from '../src/scim.ts'
 import type { DirectoryUser } from '../src/directory.ts'
 
 const BASE = 'https://sso.company.internal'
@@ -161,4 +161,58 @@ test('令牌正确返回 ok,错误返回 missing(不区分原因)', () => {
   assert.equal(checkServiceToken('Bearer tok', 'tok'), 'ok')
   assert.equal(checkServiceToken('Bearer tok2', 'tok'), 'missing')
   assert.equal(checkServiceToken('Bearer tok', 'tok2'), 'missing')
+})
+
+/** 最小 fake ServerResponse:只记录 handler 写出的状态、头与响应体 */
+function fakeRes(): {
+  res: import('node:http').ServerResponse
+  status: number
+  headers: Record<string, unknown>
+  body: string
+} {
+  const cap = {
+    res: undefined as unknown as import('node:http').ServerResponse,
+    status: 0,
+    headers: {} as Record<string, unknown>,
+    body: ''
+  }
+  const res = {
+    writeHead(status: number, headers?: Record<string, unknown>) {
+      cap.status = status
+      Object.assign(cap.headers, headers)
+      return res
+    },
+    end(body?: string) {
+      cap.body = body ?? ''
+    }
+  }
+  cap.res = res as unknown as import('node:http').ServerResponse
+  return cap
+}
+
+test('handleScimUser:畸形百分号路径返回 400 SCIM 错误体,而不是 HTML 500', async () => {
+  const prev = process.env.SSO_SCIM_TOKEN
+  process.env.SSO_SCIM_TOKEN = 'tok'
+  try {
+    const cap = fakeRes()
+    const req = {
+      method: 'GET',
+      headers: { authorization: 'Bearer tok' },
+      socket: { remoteAddress: '127.0.0.1' }
+    }
+    await handleScimUser(
+      req as unknown as import('node:http').IncomingMessage,
+      cap.res,
+      usersUrl(),
+      '%'
+    )
+    assert.equal(cap.status, 400)
+    const body = JSON.parse(cap.body) as { schemas: string[]; status: string; detail: string }
+    assert.ok(body.schemas.includes(SCIM_ERROR_SCHEMA), cap.body)
+    assert.equal(body.status, '400')
+    assert.ok(body.detail, cap.body)
+  } finally {
+    if (prev === undefined) delete process.env.SSO_SCIM_TOKEN
+    else process.env.SSO_SCIM_TOKEN = prev
+  }
 })

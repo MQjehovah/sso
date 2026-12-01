@@ -249,14 +249,25 @@ export async function handleScimUsers(req: IncomingMessage, res: ServerResponse,
 export async function handleScimUser(req: IncomingMessage, res: ServerResponse, _url: URL, id: string): Promise<void> {
   const ip = clientIp(req)
   if (preflight(req, res, ip)) return
+
+  // 路由传原始片段、这里解码:畸形百分号必须落成 SCIM 400,不能抛给 index.ts 变成 HTML 500
+  let sub: string
   try {
-    const user = (await directory.list()).find((u) => u.sub === id)
+    sub = decodeURIComponent(id)
+  } catch {
+    audit({ event: 'scim_users', ok: false, ip, detail: `路径编码非法:id=${id}` })
+    scimError(res, 400, '用户标识的 URL 编码非法')
+    return
+  }
+
+  try {
+    const user = (await directory.list()).find((u) => u.sub === sub)
     if (!user) {
-      audit({ event: 'scim_users', ok: false, ip, detail: `用户不存在:id=${id}` })
+      audit({ event: 'scim_users', ok: false, ip, detail: `用户不存在:id=${sub}` })
       scimError(res, 404, '用户不存在')
       return
     }
-    audit({ event: 'scim_users', ok: true, ip, detail: `id=${id}` })
+    audit({ event: 'scim_users', ok: true, ip, detail: `id=${sub}` })
     json(res, 200, toScimUser(user, config.issuer))
   } catch (err) {
     audit({ event: 'scim_users', ok: false, ip, detail: `目录读取失败:${(err as Error).message}` })
