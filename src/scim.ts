@@ -1,8 +1,13 @@
-import type { DirectoryUser } from './directory.ts'
+import { timingSafeEqual } from 'node:crypto'
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import { config } from './config.ts'
+import { audit } from './audit.ts'
+import { rateLimit } from './ratelimit.ts'
+import { clientIp } from './protocol.ts'
+import { createDirectory, type DirectoryUser } from './directory.ts'
 
 /**
- * SCIM 2.0 只读目录:资源拼装 + 查询参数解析(纯函数,无 IO/无 HTTP)
- * 鉴权与路由见后续任务的 HTTP 层;本模块只负责把 DirectoryUser 翻译成 SCIM 资源。
+ * SCIM 2.0 只读目录:资源拼装 + 查询参数解析 + HTTP 端点(令牌鉴权/路由见 index.ts)
  */
 
 /** SCIM 2.0 核心 User schema */
@@ -121,4 +126,140 @@ export function parseFilter(url: URL): { attribute: 'userName' | 'externalId'; v
   // SCIM 属性名大小写不敏感,统一回规范写法,保证返回类型收敛
   const attribute = m[1].toLowerCase() === 'username' ? 'userName' : 'externalId'
   return { attribute, value: m[2] }
+}
+
+// ---- HTTP 层:令牌鉴权 + 只读端点 ----
+
+/** 全量员工目录(SCIM 同步用);模块级单例,与 protocol.ts 的实例各自独立 */
+const directory = createDirectory()
+
+/** SCIM 响应(protocol.ts 的同名助手未导出,这里本地保留一份) */
+function json(res: ServerResponse, status: number, payload: unknown, headers?: Record<string, string>): void {
+  res.writeHead(status, { 'Content-Type': 'application/scim+json; charset=utf-8', ...headers })
+  res.end(JSON.stringify(payload))
+}
+
+/** SCIM 错误响应体(status 按规范用字符串) */
+function scimError(res: ServerResponse, status: number, detail: string, headers?: Record<string, string>): void {
+  json(res, status, { schemas: [SCIM_ERROR_SCHEMA], status: String(status), detail }, headers)
+}
+
+/**
+ * 校验 `Authorization: Bearer <token>`。
+ * - 未配置令牌 → disabled(调用方必须 503,绝不放行);
+ * - 头缺失/格式错误/令牌不符 → missing(不区分原因,避免给探测者更多信息);
+ * - 比较用常量时间,长度不同直接判不匹配。
+ */
+export function checkServiceToken(header: string | undefined, expected: string): 'ok' | 'missing' | 'disabled' {
+  const want = expected.trim()
+  if (want === '') return 'disabled'
+  // 认证方案大小写不敏感(RFC 6750),但必须带非空令牌
+  const m = /^Bearer\s+(\S+)$/i.exec((header ?? '').trim())
+  if (!m) return 'missing'
+  const given = Buffer.from(m[1], 'utf-8')
+  const expectedBuf = Buffer.from(want, 'utf-8')
+  if (given.length !== expectedBuf.length) return 'missing'
+  return timingSafeEqual(given, expectedBuf) ? 'ok' : 'missing'
+}
+
+/** 统一前置检查:令牌 → 方法 → 限流;已写出响应时返回 true */
+function preflight(req: IncomingMessage, res: ServerResponse, ip: string): boolean {
+  const state = checkServiceToken(req.headers.authorization, config.scimToken)
+  if (state === 'disabled') {
+    audit({ event: 'scim_users', ok: false, ip, detail: 'SCIM 未启用(未配置 SSO_SCIM_TOKEN)' })
+    scimError(res, 503, 'SCIM 接口未启用')
+    return true
+  }
+  if (state === 'missing') {
+    audit({ event: 'scim_users', ok: false, ip, detail: '服务令牌缺失或无效' })
+    scimError(res, 401, '缺少或无效的服务令牌', { 'WWW-Authenticate': 'Bearer realm="scim"' })
+    return true
+  }
+  // 只读:除 GET 外一律 405(HEAD/POST/PUT/PATCH/DELETE 都不放行)
+  if (req.method !== 'GET') {
+    audit({ event: 'scim_users', ok: false, ip, detail: `不支持的方法:${req.method ?? ''}` })
+    scimError(res, 405, 'SCIM 只读接口仅支持 GET', { Allow: 'GET' })
+    return true
+  }
+  if (!rateLimit(`scim:${ip}`, 60, 60_000)) {
+    audit({ event: 'scim_users', ok: false, ip, detail: '请求过于频繁' })
+    scimError(res, 429, '请求过于频繁,请稍后再试')
+    return true
+  }
+  return false
+}
+
+/** GET /scim/v2/ServiceProviderConfig:声明只读能力(写操作全部 unsupported) */
+export async function handleScimServiceProviderConfig(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  const ip = clientIp(req)
+  if (preflight(req, res, ip)) return
+  audit({ event: 'scim_users', ok: true, ip, detail: 'serviceProviderConfig' })
+  json(res, 200, {
+    schemas: ['urn:ietf:params:scim:schemas:core:2.0:ServiceProviderConfig'],
+    patch: { supported: false },
+    bulk: { supported: false, maxOperations: 0, maxPayloadSize: 0 },
+    filter: { supported: true, maxResults: 500 },
+    changePassword: { supported: false },
+    sort: { supported: true },
+    etag: { supported: false },
+    authenticationSchemes: [{ type: 'oauthbearertoken', name: 'Service Token', primary: true }]
+  })
+}
+
+/** GET /scim/v2/Users:分页 + userName/externalId 精确过滤 */
+export async function handleScimUsers(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
+  const ip = clientIp(req)
+  if (preflight(req, res, ip)) return
+
+  const { startIndex, count } = parsePagination(url)
+  let filter: { attribute: 'userName' | 'externalId'; value: string } | null = null
+  try {
+    filter = parseFilter(url)
+  } catch (err) {
+    if (!(err instanceof ScimFilterError)) {
+      audit({ event: 'scim_users', ok: false, ip, detail: `过滤器解析失败:${(err as Error).message}` })
+      scimError(res, 500, '服务内部错误')
+      return
+    }
+    audit({ event: 'scim_users', ok: false, ip, detail: `不支持的过滤器:${err.message}` })
+    json(res, 400, {
+      schemas: [SCIM_ERROR_SCHEMA],
+      status: '400',
+      scimType: 'invalidFilter',
+      detail: '不支持的过滤器语法,仅支持 userName/externalId eq'
+    })
+    return
+  }
+
+  const exact = filter
+  try {
+    const users = await directory.list()
+    // 不支持 filter 时返回全量;支持时按 sub 精确匹配(externalId 与 userName 同义)
+    const matched = exact ? users.filter((u) => u.sub === exact.value) : users
+    const page = toScimList(matched, { startIndex, count, baseUrl: config.issuer })
+    audit({ event: 'scim_users', ok: true, ip, detail: `startIndex=${page.startIndex} count=${count} total=${page.totalResults}` })
+    json(res, 200, page)
+  } catch (err) {
+    audit({ event: 'scim_users', ok: false, ip, detail: `目录读取失败:${(err as Error).message}` })
+    scimError(res, 500, '目录读取失败')
+  }
+}
+
+/** GET /scim/v2/Users/{id}:按 sub 查单个用户,找不到 404 */
+export async function handleScimUser(req: IncomingMessage, res: ServerResponse, _url: URL, id: string): Promise<void> {
+  const ip = clientIp(req)
+  if (preflight(req, res, ip)) return
+  try {
+    const user = (await directory.list()).find((u) => u.sub === id)
+    if (!user) {
+      audit({ event: 'scim_users', ok: false, ip, detail: `用户不存在:id=${id}` })
+      scimError(res, 404, '用户不存在')
+      return
+    }
+    audit({ event: 'scim_users', ok: true, ip, detail: `id=${id}` })
+    json(res, 200, toScimUser(user, config.issuer))
+  } catch (err) {
+    audit({ event: 'scim_users', ok: false, ip, detail: `目录读取失败:${(err as Error).message}` })
+    scimError(res, 500, '目录读取失败')
+  }
 }

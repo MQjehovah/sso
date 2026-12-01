@@ -108,6 +108,11 @@ export const config = {
   },
   fileUsersPath: process.env.FILE_USERS_PATH ?? './data/users.json',
 
+  /** SCIM 只读目录接口的服务令牌;空串=未启用(接口返回 503) */
+  get scimToken(): string {
+    return (process.env.SSO_SCIM_TOKEN ?? '').trim()
+  },
+
   /**
    * 目录结果补充映射(SSO_PROFILE_OVERRIDES JSON,形如 {"工号":{"dingtalkUserId":"...","mobile":"..."}})。
    * 懒解析并缓存;仅非空字符串在目录结果上覆盖,空串/非法结构不生效(非法时整体按空并告警)。

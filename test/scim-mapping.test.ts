@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { toScimUser, toScimList, parsePagination, parseFilter, ScimFilterError, SCIM_ENTERPRISE_SCHEMA } from '../src/scim.ts'
+import { toScimUser, toScimList, parsePagination, parseFilter, ScimFilterError, SCIM_ENTERPRISE_SCHEMA, checkServiceToken } from '../src/scim.ts'
 import type { DirectoryUser } from '../src/directory.ts'
 
 const BASE = 'https://sso.company.internal'
@@ -147,4 +147,18 @@ test('parseFilter:无 filter 参数返回 null', () => {
 
 test('parseFilter:值里的 * 原样保留,由调用方做精确相等比较', () => {
   assert.deepEqual(parseFilter(filterUrl('userName eq "*"')), { attribute: 'userName', value: '*' })
+})
+
+test('未配置令牌时接口处于禁用态', () => {
+  assert.equal(checkServiceToken('Bearer x', ''), 'disabled')
+})
+test('缺失或格式错误的 Authorization 视为 missing', () => {
+  assert.equal(checkServiceToken(undefined, 'tok'), 'missing')
+  assert.equal(checkServiceToken('Basic tok', 'tok'), 'missing')
+  assert.equal(checkServiceToken('Bearer', 'tok'), 'missing')
+})
+test('令牌正确返回 ok,错误返回 missing(不区分原因)', () => {
+  assert.equal(checkServiceToken('Bearer tok', 'tok'), 'ok')
+  assert.equal(checkServiceToken('Bearer tok2', 'tok'), 'missing')
+  assert.equal(checkServiceToken('Bearer tok', 'tok2'), 'missing')
 })
