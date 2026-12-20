@@ -27,7 +27,8 @@
       "name": "公司 IM",
       "redirect_uris": [
         "https://im.xzrobot.com/api/auth/oidc/callback",
-        "http://127.0.0.1:8095/api/auth/oidc/callback"
+        "http://127.0.0.1:8095/api/auth/oidc/callback",
+        "xzrobot-im://auth/callback"
       ],
       "post_logout_redirect_uris": ["https://im.xzrobot.com/"],
       "default_role": "user",
