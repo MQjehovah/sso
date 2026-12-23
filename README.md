@@ -161,7 +161,12 @@ npm run key:prune       # 例:[keys] 已退休: ab12...
 | `/login` | GET | 登录页(扫码 / 账号密码双通道) |
 | `/login/password` | POST | 账号密码登录(LDAP / 文件目录),成功后发 code |
 | `/dingtalk/start` | GET | 跳转钉钉扫码授权页;未配置扫码时返回友好提示 |
-| `/dingtalk/callback` | GET | 钉钉回调,换取身份并完成登录 |
+| `/dingtalk/callback` | GET | 钉钉回调,换取身份并完成登录;嵌入式扫码场景下写 `sso_sid` Cookie 并通过 `postMessage` 回传一次性授权码 |
+| `/embedded/config` | GET | 嵌入式登录能力查询(`client_id`):返回客户端展示名与是否启用钉钉扫码 |
+| `/embedded/start` | POST | 创建嵌入式登录事务(JSON,校验 client/redirect_uri/PKCE),返回 `tx`/`csrf` 供业务后端服务端调用 |
+| `/embedded/password` | POST | 嵌入式账号密码校验(`tx`/`csrf`),成功返回授权码与一次性 `bridge_ticket` |
+| `/embedded/qr` | GET | 嵌入式钉钉扫码入口,在 iframe 内跳转钉钉授权页 |
+| `/embedded/bridge` | GET | 隐藏 iframe 用一次性票据写回 `sso_sid` Cookie,保持其它系统单点登录 |
 | `/token` | POST | 授权码、refresh_token 或 token-exchange(`urn:ietf:params:oauth:grant-type:token-exchange`)换取令牌;交换用本客户端自己的 id_token/access_token 换取 `audience` 指定的短期 token,受众须在该客户端 `allowed_audiences` 内。**refresh token 一次性使用,每次刷新都会轮换**;刷新沿用首次授权时间,受绝对会话上限约束(`refresh_ttl_hours`)。**公共客户端(`public: true`)不带 `client_secret`,仅凭 `client_id` 认证,授权码必须带正确 `code_verifier`** |
 | `/userinfo` | GET | 用 Bearer access_token 返回 `sub/name/dept/roles`(有钉钉号时含 `dingtalk`) |
 | `/logout` | GET | 销毁会话并吊销该用户 refresh token,可跳回已登记的 `post_logout_redirect_uri` |
