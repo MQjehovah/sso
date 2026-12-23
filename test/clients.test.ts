@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { expandSecret } from '../src/clients.ts'
+import { expandRoles, expandSecret } from '../src/clients.ts'
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..')
 const tmpDirs: string[] = []
@@ -39,6 +39,20 @@ function loadClientsWith(client: Record<string, unknown>) {
 function loadConfidentialWith(overrides: Record<string, unknown>) {
   return loadClientsWith({ client_id: 'test', client_secret: 's', redirect_uris: [], ...overrides })
 }
+
+test('expandRoles 优先使用 user_role_map，其次部门映射与默认角色', () => {
+  const client = {
+    client_id: 'im',
+    redirect_uris: [],
+    user_role_map: { '10001': 'admin' },
+    dept_role_map: { 平台组: 'ops' },
+    default_role: 'user'
+  }
+  assert.deepEqual(expandRoles(client, '平台组', '10001'), ['admin'])
+  assert.deepEqual(expandRoles(client, '平台组', '10002'), ['ops'])
+  assert.deepEqual(expandRoles(client, '其他部门', '10001'), ['admin'])
+  assert.deepEqual(expandRoles(client, '其他部门'), ['user'])
+})
 
 test('${ENV:NAME} 占位被环境变量替换', () => {
   process.env.TEST_SECRET_X = 's3cret'

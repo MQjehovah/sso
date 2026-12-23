@@ -19,7 +19,7 @@ import { createResetCodeStore, requestReset, confirmReset, type ResetDeps } from
 import { checkPasswordStrength, describePasswordIssues, friendlyPasswordError } from './password-policy.ts'
 import { buildScanUrl, newDingtalkState, exchangeIdentity } from './dingtalk.ts'
 import { config as cfgAll } from './config.ts'
-import { breakoutPage, homePage, loginPage, messagePage, profilePage, resetPage, sessionConfirmPage } from './render.ts'
+import { breakoutPage, embeddedQrDonePage, homePage, loginPage, messagePage, profilePage, resetPage, sessionConfirmPage } from './render.ts'
 import { issueCsrf, verifyCsrf } from './csrf.ts'
 
 const directory = createDirectory()
@@ -37,8 +37,16 @@ const resetDeps: ResetDeps = {
   audit
 }
 
-/** 钉钉 state → 登录事务(防回调伪造) */
-const dingtalkStates = new Map<string, { txId: string; created_at: number }>()
+/** 钉钉 state → 登录事务(防回调伪造);embedded 标记表示扫码完成后通过 postMessage 回传授权码 */
+const dingtalkStates = new Map<string, { txId: string; created_at: number; embedded?: { origin: string } }>()
+
+/** 嵌入式登录（Rosiwit Talk 本地登录页）桥接票据：一次性把 SSO 会话 Cookie 写回浏览器 */
+const bridgeTickets = new Map<string, { sid: string; expiresAt: number }>()
+const BRIDGE_TICKET_TTL_MS = 60_000
+/** 嵌入式密码登录按 tx 限制尝试次数，避免同一登录事务被暴力尝试 */
+const embeddedPwdAttempts = new Map<string, { count: number; resetAt: number }>()
+const EMBEDDED_PWD_MAX_ATTEMPTS = 8
+const EMBEDDED_PWD_WINDOW_MS = 10 * 60_000
 
 export function parseCookies(header: string | undefined): Record<string, string> {
   const out: Record<string, string> = {}
@@ -296,6 +304,185 @@ export async function handleLoginPage(req: import('node:http').IncomingMessage, 
   html(res, 200, loginPage({ txId, tab, clientName: client?.name, error, dingtalkEnabled: qrEnabled, csrf: issueCsrf(txId) }))
 }
 
+// ---- 嵌入式登录（Rosiwit Talk 本地登录页；仍由 SSO 校验凭据并签发授权码） ----
+
+async function readJsonBody(req: import('node:http').IncomingMessage): Promise<Record<string, unknown>> {
+  try {
+    const raw = (await readBody(req)).toString('utf-8')
+    const parsed: unknown = raw.trim() === '' ? {} : JSON.parse(raw)
+    return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {}
+  } catch {
+    return {}
+  }
+}
+
+function jsonString(value: unknown): string {
+  return typeof value === 'string' ? value : ''
+}
+
+function issueBridgeTicket(sid: string): string {
+  const now = Date.now()
+  for (const [key, entry] of bridgeTickets) {
+    if (entry.expiresAt <= now) bridgeTickets.delete(key)
+  }
+  const ticket = randomBytes(24).toString('hex')
+  bridgeTickets.set(ticket, { sid, expiresAt: now + BRIDGE_TICKET_TTL_MS })
+  return ticket
+}
+
+/** 查询嵌入式登录能力：是否启用钉钉扫码 + 客户端展示名 */
+export async function handleEmbeddedConfig(
+  _req: import('node:http').IncomingMessage,
+  res: import('node:http').ServerResponse,
+  url: URL
+): Promise<void> {
+  const client = getClient(url.searchParams.get('client_id') ?? '')
+  if (!client) return json(res, 400, { error: '无效的接入方' })
+  return json(res, 200, {
+    client_id: client.client_id,
+    client_name: client.name,
+    dingtalk_enabled: cfgAll.dingtalkConfigured
+  })
+}
+
+/** 创建嵌入式登录事务：返回 tx / csrf 给可信业务后端，由后端保存并在服务端调用后续接口 */
+export async function handleEmbeddedStart(req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse): Promise<void> {
+  const ip = clientIp(req)
+  if (!rateLimit(`embedded:start:${ip}`, 120, 60_000)) {
+    return json(res, 429, { error: '请求过于频繁，请稍后再试' })
+  }
+  const body = await readJsonBody(req)
+  const client = getClient(jsonString(body.client_id))
+  const redirectUri = jsonString(body.redirect_uri)
+  if (!client || !client.redirect_uris.includes(redirectUri)) {
+    return json(res, 400, { error: '无效的接入方' })
+  }
+  if (jsonString(body.response_type) !== 'code') {
+    return json(res, 400, { error: '不支持的反应类型' })
+  }
+  const scope = jsonString(body.scope)
+  if (!scope.split(' ').includes('openid')) {
+    return json(res, 400, { error: '缺少 scope' })
+  }
+  const codeChallenge = jsonString(body.code_challenge) || undefined
+  if (client.public === true && !codeChallenge) {
+    return json(res, 400, { error: '缺少 PKCE 参数' })
+  }
+  if (codeChallenge && jsonString(body.code_challenge_method) !== 'S256') {
+    return json(res, 400, { error: '不支持的 PKCE 方法' })
+  }
+  const tx: PendingTx = {
+    id: randomBytes(16).toString('hex'),
+    client_id: client.client_id,
+    redirect_uri: redirectUri,
+    scope,
+    state: jsonString(body.state) || undefined,
+    nonce: jsonString(body.nonce) || undefined,
+    code_challenge: codeChallenge,
+    created_at: Date.now()
+  }
+  putTx(tx)
+  return json(res, 200, {
+    tx: tx.id,
+    csrf: issueCsrf(tx.id),
+    dingtalk_enabled: cfgAll.dingtalkConfigured,
+    client_name: client.name
+  })
+}
+
+/** 嵌入式账号密码登录：JSON 调用，成功返回一次性授权码（仍走 /token + PKCE 换取令牌） */
+export async function handleEmbeddedPassword(req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse): Promise<void> {
+  const ip = clientIp(req)
+  if (!rateLimit(`embedded:pwd:${ip}`, 120, 60_000)) {
+    return json(res, 429, { error: '尝试过于频繁，请稍后再试' })
+  }
+  const body = await readJsonBody(req)
+  const txId = jsonString(body.tx)
+  const tx = takeTx(txId)
+  if (!tx) return json(res, 400, { error: '登录事务已过期，请重新登录' })
+  if (!verifyCsrf(txId, jsonString(body.csrf))) {
+    return json(res, 400, { error: '登录已过期，请重新打开登录页' })
+  }
+  const now = Date.now()
+  const attempt = embeddedPwdAttempts.get(txId)
+  if (attempt && attempt.resetAt > now && attempt.count >= EMBEDDED_PWD_MAX_ATTEMPTS) {
+    return json(res, 429, { error: '密码尝试次数过多，请重新登录' })
+  }
+  const username = jsonString(body.username).trim()
+  const password = jsonString(body.password)
+  if (username === '' || password === '') {
+    return json(res, 400, { error: '请输入工号/手机号和密码' })
+  }
+  const user = await verifier.verify(username, password)
+  if (!user || user.status !== 'active') {
+    const next = attempt && attempt.resetAt > now ? attempt : { count: 0, resetAt: now + EMBEDDED_PWD_WINDOW_MS }
+    next.count += 1
+    embeddedPwdAttempts.set(txId, next)
+    audit({ event: 'login_password', ok: false, sub: user?.sub, client_id: tx.client_id, ip, detail: user ? '账号已禁用' : '凭据错误' })
+    return user
+      ? json(res, 403, { error: '账号已被禁用，请联系管理员' })
+      : json(res, 401, { error: '工号/手机号或密码不正确' })
+  }
+  embeddedPwdAttempts.delete(txId)
+  if (!finishTx(tx.id)) return json(res, 400, { error: '登录事务已过期，请重新登录' })
+  audit({ event: 'login_password', ok: true, sub: user.sub, client_id: tx.client_id, ip })
+  const session = createSession(user.sub, user.name, user.dept, 'pwd', user.dingtalkUserId, user.email, user.mobile)
+  const code = issueCode(tx, session)
+  return json(res, 200, {
+    code,
+    state: tx.state ?? null,
+    bridge_ticket: issueBridgeTicket(session.sid)
+  })
+}
+
+/** 嵌入式钉钉扫码：iframe 内跳转钉钉授权页；回调成功后 postMessage 回传 code */
+export async function handleEmbeddedQrStart(
+  _req: import('node:http').IncomingMessage,
+  res: import('node:http').ServerResponse,
+  url: URL
+): Promise<void> {
+  if (!cfgAll.dingtalkConfigured) {
+    return html(res, 400, messagePage('钉钉扫码未启用', '请使用账号密码登录', false))
+  }
+  const txId = url.searchParams.get('tx') ?? ''
+  const tx = takeTx(txId)
+  if (!tx || !verifyCsrf(txId, url.searchParams.get('csrf') ?? '')) {
+    return html(res, 400, messagePage('登录已过期', '请返回 Rosiwit Talk 重新发起登录', false))
+  }
+  let origin = ''
+  try {
+    origin = new URL(tx.redirect_uri).origin
+  } catch {
+    origin = ''
+  }
+  if (origin === '') {
+    return html(res, 400, messagePage('登录配置有误', '回调地址无效', false))
+  }
+  const state = newDingtalkState()
+  dingtalkStates.set(state, { txId, created_at: Date.now(), embedded: { origin } })
+  redirect(res, buildScanUrl(state))
+}
+
+/** 隐藏 iframe 回写 SSO 会话 Cookie；票据一次性、60 秒有效 */
+export async function handleEmbeddedBridge(
+  _req: import('node:http').IncomingMessage,
+  res: import('node:http').ServerResponse,
+  url: URL
+): Promise<void> {
+  const ticket = url.searchParams.get('ticket') ?? ''
+  const entry = bridgeTickets.get(ticket)
+  bridgeTickets.delete(ticket)
+  if (!entry || entry.expiresAt <= Date.now()) {
+    return html(res, 400, messagePage('登录已过期', '请返回 Rosiwit Talk 重试', false))
+  }
+  res.setHeader('Set-Cookie', [
+    `sso_sid=${entry.sid}; ${sessionCookieAttrs()}; Max-Age=${Math.floor(config.sessionTtlMs / 1000)}`
+  ])
+  html(res, 200, '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>Rosiwit Talk</title></head><body style="margin:0;background:transparent"></body></html>')
+}
+
 export async function handlePasswordLogin(req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse, url: URL): Promise<void> {
   const ip = clientIp(req)
   if (!rateLimit(`pwd:${ip}`, 10, 60_000)) {
@@ -375,6 +562,16 @@ export async function handleDingtalkCallback(req: import('node:http').IncomingMe
     }
       audit({ event: 'login_qr', ok: true, sub: user.sub, client_id: tx.client_id, ip })
       const session = createSession(user.sub, user.name, user.dept, 'qr', user.dingtalkUserId, user.email, user.mobile)
+      if (bound.embedded) {
+        if (!finishTx(tx.id)) {
+          return html(res, 400, messagePage('登录事务已过期', '请返回 Rosiwit Talk 重新发起登录', false))
+        }
+        const code = issueCode(tx, session)
+        res.setHeader('Set-Cookie', [
+          `sso_sid=${session.sid}; ${sessionCookieAttrs()}; Max-Age=${Math.floor(config.sessionTtlMs / 1000)}`
+        ])
+        return html(res, 200, embeddedQrDonePage({ code, state: tx.state ?? '', targetOrigin: bound.embedded.origin }))
+      }
       // iframe 内完成的扫码:让顶层窗口跳转,避免业务应用被渲染在二维码 iframe 里
       const inIframe = String(req.headers['sec-fetch-dest'] ?? '') === 'iframe'
       issueCodeRedirect(res, tx, session, { breakout: inIframe })
@@ -487,7 +684,7 @@ export async function handleToken(req: import('node:http').IncomingMessage, res:
     const newRefresh = issueRefreshToken(old.sub, old.name, old.dept, clientId, old.dingtalkUserId, refreshTtlMs, old.authTime, old.email, old.mobile)
     const now = Math.floor(Date.now() / 1000)
     const { privateKey, kid } = await getSigningKey()
-    const roles = expandRoles(client, old.dept)
+    const roles = expandRoles(client, old.dept, old.sub)
     const accessToken = await new SignJWT({ scope: 'openid profile', dept: old.dept, roles, name: old.name, ...dingtalkClaim(old.dingtalkUserId), ...(old.email ? { email: old.email } : {}), ...(old.mobile ? { mobile: old.mobile } : {}) })
       .setProtectedHeader({ alg: 'RS256', kid })
       .setIssuer(config.issuer)
@@ -540,7 +737,7 @@ export async function handleToken(req: import('node:http').IncomingMessage, res:
     }
   }
 
-  const roles = expandRoles(client, codeRecord.dept)
+  const roles = expandRoles(client, codeRecord.dept, codeRecord.sub)
   const now = Math.floor(Date.now() / 1000)
   const { privateKey, kid } = await getSigningKey()
 

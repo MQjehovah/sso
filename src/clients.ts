@@ -16,6 +16,8 @@ export interface OidcClient {
   /** 公共客户端:无 client_secret(与 client_secret 互斥),授权必须使用 PKCE(S256);默认 false=机密客户端 */
   public?: boolean
   dept_role_map?: Record<string, string>
+  /** 指定用户（sub/uid）单独映射角色，优先级高于部门映射 */
+  user_role_map?: Record<string, string>
   default_role?: string
   /** 本客户端 refresh token 有效期(小时),默认 12;由首次授权时间起算(轮换不延长) */
   refresh_ttl_hours?: number
@@ -94,8 +96,9 @@ export function getClient(clientId: string | null | undefined): OidcClient | nul
   return loadClients().get(clientId) ?? null
 }
 
-export function expandRoles(client: OidcClient, dept: string): string[] {
-  const role = client.dept_role_map?.[dept] ?? client.default_role ?? 'user'
+export function expandRoles(client: OidcClient, dept: string, sub?: string): string[] {
+  const byUser = sub ? client.user_role_map?.[sub] : undefined
+  const role = byUser ?? client.dept_role_map?.[dept] ?? client.default_role ?? 'user'
   return [role]
 }
 

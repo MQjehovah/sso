@@ -190,6 +190,25 @@ export function messagePage(title: string, detail: string, ok: boolean): string 
  * 扫码 iframe 内登录完成后的跳出页:把顶层窗口导航到业务回调 URL。
  * target 由服务端构造(注册的 redirect_uri + code + state),JS 侧用 JSON 字符串字面量防注入。
  */
+/** 嵌入式扫码完成页：不跳出 iframe，用 postMessage 把一次性授权码交给受信任的业务页面 */
+export function embeddedQrDonePage(opts: { code: string; state: string; targetOrigin: string }): string {
+  // 内联脚本里必须把 < > & 转义成 \u003c 形式，避免 state 等字段里的 </script> 跳出脚本块
+  const safeInlineJson = (value: unknown): string =>
+    JSON.stringify(value).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026')
+  // 传 JSON 字符串而不是裸对象：跨 iframe 在 dart2js / 各种嵌入环境里都按 String 接收，最稳定
+  const payload = safeInlineJson(JSON.stringify({ type: 'rosiwit-sso:qr-complete', code: opts.code, state: opts.state }))
+  const origin = safeInlineJson(opts.targetOrigin)
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>登录成功</title>
+<style>${BASE_STYLE}</style></head><body>
+<div class="card" style="text-align:center">
+  <div class="logo"><span class="mark">✓</span></div>
+  <h1>扫码成功</h1>
+  <p class="sub">正在返回 Rosiwit Talk…</p>
+</div>
+<script>(function(){try{window.parent.postMessage(${payload}, ${origin});}catch(e){}})();</script>
+</body></html>`
+}
+
 export function breakoutPage(target: string): string {
   const safe = JSON.stringify(target)
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>登录成功</title>

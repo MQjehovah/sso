@@ -3,6 +3,7 @@ import { config } from './config.ts'
 import { loadClients } from './clients.ts'
 import {
   handleAuthorize, handleAuthorizeContinue, handleAuthorizeSwitch, handleDiscovery, handleDingtalkCallback, handleDingtalkStart,
+  handleEmbeddedBridge, handleEmbeddedConfig, handleEmbeddedPassword, handleEmbeddedQrStart, handleEmbeddedStart,
   handleHome,
   handleJwks, handleLoginPage, handleLogout, handlePasswordLogin,
   handleProfile, handleProfileLogout, handleProfilePassword, handleProfileSwitch, handleResetConfirm, handleResetPage, handleResetRequest,
@@ -39,6 +40,11 @@ async function route(req: IncomingMessage, res: ServerResponse): Promise<void> {
   if (path === '/login/password' && req.method === 'POST') return handlePasswordLogin(req, res, url)
   if (path === '/dingtalk/start') return handleDingtalkStart(res, url)
   if (path === '/dingtalk/callback') return handleDingtalkCallback(req, res, url)
+  if (path === '/embedded/config' && req.method === 'GET') return handleEmbeddedConfig(req, res, url)
+  if (path === '/embedded/start' && req.method === 'POST') return handleEmbeddedStart(req, res)
+  if (path === '/embedded/password' && req.method === 'POST') return handleEmbeddedPassword(req, res)
+  if (path === '/embedded/qr' && req.method === 'GET') return handleEmbeddedQrStart(req, res, url)
+  if (path === '/embedded/bridge' && req.method === 'GET') return handleEmbeddedBridge(req, res, url)
   if (path === '/token' && req.method === 'POST') return handleToken(req, res)
   if (path === '/userinfo') return handleUserinfo(req, res)
   if (path === '/scim/v2/ServiceProviderConfig') return handleScimServiceProviderConfig(req, res)
