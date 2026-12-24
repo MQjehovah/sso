@@ -59,6 +59,7 @@
       "redirect_uris": [
         "http://127.0.0.1:8093/api/auth/oidc/callback"
       ],
+      "allowed_audiences": ["im"],
       "default_role": "user",
       "refresh_ttl_hours": 12,
       "dept_role_map": {
